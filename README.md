@@ -1,17 +1,22 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/banner-en-dark.svg">
-    <img src="assets/banner-en-light.svg" width="620" alt="Task Hub — Watch Orca chats, answer questions and plan tasks">
+    <img src="assets/banner-en-light.svg" width="840" alt="Task Hub — Cross-Bot Session Co-Management &amp; Seamless Switching for Orca">
   </picture>
 </p>
 
 <p align="center">English · <a href="README_CN.md">简体中文</a></p>
 
-Task Hub brings chats from multiple bots into Orca’s right sidebar. Answer a question, review a permission request or schedule a follow-up without losing track of the other sessions.
+When you work across bots and project workspaces in Orca, each conversation sits under a different entry in the left sidebar. Switching windows to check on each bot breaks your train of thought, and a request can go unanswered. **Task Hub** brings watched and active sessions together in the right sidebar.
+
+- **Manage sessions across bots and switch seamlessly.** Click a title to jump to that chat. With `FOLLOW` on, the panel follows you to the target workspace. Unread status syncs both ways with Orca’s left sidebar, and `RUN(n)` shows how many workers are running.
+- **Decide and reply without switching windows.** Expand the full message, answer multiple **Needs you** questions or send a quick reply in place. Live **Allow / Deny** alerts flag tools waiting for permission.
+- **See color only when you need to act.** Routine activity and background runs stay monochrome. Purple flags decisions and permissions. Blue marks unread replies in priority sessions and due reminders.
+- **Plan follow-ups with P0–P3 alerts.** Move a session between `NORMAL ⇄ WATCH ⇄ TASK`, then set a target time and a review reminder.
 
 ![Active sessions in light and dark modes](media/cover.png)
 
-## Calm Monochrome by Default, Color Only When Intervention Is Needed
+## Working in Active
 
 **Active Watch** brings together running chats, questions and recent activity from the last 12 hours. Pin a chat to keep it in view. Open its title to jump to the conversation. With **FOLLOW** on, Task Hub attempts to reopen in the destination workspace.
 

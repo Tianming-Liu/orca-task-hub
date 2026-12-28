@@ -1,17 +1,22 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/banner-zh-dark.svg">
-    <img src="assets/banner-zh-light.svg" width="540" alt="Task Hub — 在 Orca 侧栏跟进会话、答复问题、安排任务">
+    <img src="assets/banner-zh-light.svg" width="540" alt="Task Hub — Orca 跨 Bot 会话统一共管与无缝切换边栏">
   </picture>
 </p>
 
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
-Task Hub 把多个 Bot 的会话集中到 Orca 右侧栏。你可以一边跟进其他会话，一边回答问题、查看授权请求，或给后续工作设定提醒。
+在 Orca 里同时用多个 Bot 推进不同项目时，会话散落在左侧栏的不同工作区里。来回切窗容易打断思路，也容易漏掉卡住进度的请求。**Task Hub** 把各个 Bot 的盯盘与活跃会话集中到右侧栏。
+
+- **跨 Bot 会话共同管理与无缝切换**。点击标题直达目标会话，开启 `FOLLOW` 后右侧面板自动跟随到目标工作区。未读状态与 Orca 左侧栏双向同步，`RUN(n)` 显示正在运行的 worker 数量。
+- **免切窗原地拍板与快捷回复**。在当前工作区展开消息全文，逐项回答「待拍板」（Needs you）中的多个问题，或直接发送快捷回复。工具等待授权时，边栏实时显示 **Allow / Deny** 提醒。
+- **平时保持黑白，仅需立即介入时着色**。常态和后台运行均为单色。紫色提示待拍板或待授权，蓝色提示重点会话有未读回复或提醒到期。
+- **轻量任务排期与 P0–P3 分级提醒**。按需在 `NORMAL ⇄ WATCH ⇄ TASK` 之间切换，把盯盘会话转为计划任务，设置目标时间和回看提醒。
 
 ![亮色与暗色模式下的活跃会话](media/cover.png)
 
-## 默认使用黑白，只在需要你介入时突出颜色
+## 使用活跃列表
 
 **活跃盯盘（Active）** 汇集正在运行、等待拍板或最近 12 小时有活动的会话。置顶可让重要会话保持在前面。点击标题跳到原会话，开启「跟随」后，Task Hub 会尝试在目标工作区重新打开面板。
 

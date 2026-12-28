@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "task-hub",
   "name": "Task Hub",
-  "version": "0.1.0",
-  "description": "Watch active Orca chats, answer questions and plan tasks with priority reminders.",
+  "version": "0.1.1",
+  "description": "Co-manage cross-bot sessions in one TUI sidebar: switch workspaces seamlessly, answer decisions and reply inline.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -43,7 +43,6 @@
       "kind": "agent:read"
     }
   ],
-  "publisher": "tianming-liu",
   "author": { "name": "Tianming Liu" },
   "repository": "https://github.com/Tianming-Liu/orca-task-hub",
   "license": "MIT",

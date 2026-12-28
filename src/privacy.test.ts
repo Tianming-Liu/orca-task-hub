@@ -44,7 +44,7 @@ test('Tracked files contain no private fixtures, credentials, host identifiers o
   const manifest = JSON.parse(readFileSync(root + 'orca-plugin.json', 'utf8'))
   assert.equal(manifest.id, 'task-hub')
   assert.equal(manifest.contributes.panels[0].id, manifest.id)
-  assert.equal(manifest.publisher, 'tianming-liu')
+  assert.ok(!('publisher' in manifest), 'Orca derives the publisher from the repository owner')
   assert.equal(manifest.license, 'MIT')
   const media = [
     manifest.icon,
