@@ -1,0 +1,102 @@
+/* Checkout supplies all roles. Variants override only the roles they change. */
+:root {
+  --decision-hover: color-mix(in srgb, var(--tone-urgent-line) 16%, var(--tone-urgent-bg));
+  color-scheme: light;
+  --surface-canvas: #f8f8f8;
+  --surface-bar: #f3f3f3;
+  --surface-card: #fff;
+  --surface-recessed: #e9e9e9;
+  --surface-overlay: rgb(17 17 17 / 35%);
+  --ink-primary: #0b0d0f;
+  --ink-secondary: #464646;
+  --ink-muted: #707070;
+  --line-frame: #181818;
+  --line-subtle: #cccccc;
+  --line-partition: #555555;
+  --line-strong: #0b0d0f;
+  --tone-info-line: #0066dc;
+  --tone-info-ink: #004ba8;
+  --tone-urgent-bg: #f2ecfe;
+  --tone-urgent-line: #7c3aed;
+  --tone-urgent-ink: #5b21b6;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-canvas: #000;
+  --surface-bar: #0a0a0a;
+  --surface-card: #000;
+  --surface-recessed: #1c1c1c;
+  --surface-overlay: rgb(0 0 0 / 65%);
+  --ink-primary: #e3eaf1;
+  --ink-secondary: #9f9f9f;
+  --ink-muted: #898989;
+  --line-frame: #3d3d3d;
+  --line-subtle: #2b2b2b;
+  --line-partition: #616161;
+  --line-strong: #898989;
+  --tone-info-line: #68a3e0;
+  --tone-info-ink: #75b6fb;
+  --tone-urgent-bg: #150f20;
+  --tone-urgent-line: #8b63c7;
+  --tone-urgent-ink: #ce9efa;
+}
+
+/* Mono uses the same signal mapping in both modes. */
+:root[data-preset="mono"] {
+  --surface-card: #fff;
+  --surface-canvas: #fafafa;
+  --surface-bar: #eee;
+  --surface-recessed: #ddd;
+  --surface-overlay: rgb(0 0 0 / 45%);
+  --ink-primary: #000;
+  --ink-secondary: #333;
+  --ink-muted: #666;
+  --line-frame: var(--ink-primary);
+  --line-subtle: #bbb;
+  --line-partition: var(--ink-muted);
+  --line-strong: var(--ink-primary);
+  --tone-info-line: var(--ink-primary);
+  --tone-info-ink: var(--ink-primary);
+  --tone-urgent-bg: var(--surface-recessed);
+  --tone-urgent-line: var(--ink-primary);
+  --tone-urgent-ink: var(--ink-primary);
+}
+
+:root[data-preset="mono"][data-theme="dark"] {
+  --surface-card: #000;
+  --surface-canvas: #080808;
+  --surface-bar: #111;
+  --surface-recessed: #292929;
+  --ink-primary: #fff;
+  --ink-secondary: #ccc;
+  --ink-muted: #999;
+  --line-subtle: #444;
+}
+
+:root[data-preset="soft"] {
+  --radius-ctrl: 3px;
+  --radius-box: 4px;
+  --surface-canvas: #f2f2f2;
+  --surface-bar: #ededed;
+  --surface-recessed: #e3e3e3;
+  --ink-primary: #2a2a2a;
+  --line-frame: #959595;
+  --line-subtle: #cecece;
+  --line-partition: #999999;
+  --tone-info-line: #3961aa;
+  --tone-urgent-line: #7956b9;
+}
+
+:root[data-preset="soft"][data-theme="dark"] {
+  --surface-canvas: #1b1b1b;
+  --surface-card: #242424;
+  --surface-bar: #2f2f2f;
+  --surface-recessed: #393939;
+  --ink-primary: #f2f2f2;
+  --line-frame: #646464;
+  --line-subtle: #474747;
+  --line-partition: #8c8c8c;
+  --tone-info-line: #8ab5ee;
+  --tone-urgent-line: #ae8de0;
+}

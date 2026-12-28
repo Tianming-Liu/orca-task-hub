@@ -1,0 +1,233 @@
+:root {
+  --frame: var(--bw-hairline) solid var(--line-frame);
+  --subtle: var(--bw-hairline) solid var(--line-subtle);
+  --partition: var(--bw-hairline) dashed var(--line-partition);
+  --seg-active-bg: var(--ink-primary);
+  --seg-active-ink: var(--surface-card);
+}
+
+::selection { background: var(--ink-primary); color: var(--surface-card); }
+:focus-visible { outline-color: var(--ink-primary); }
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--surface-canvas);
+  color: var(--ink-primary);
+  font: var(--fs-md)/1.45 var(--type-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+button, input, select {
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+}
+
+.ui-glyph {
+  display: block;
+  width: 1.05em;
+  height: 1.05em;
+  flex: 0 0 auto;
+}
+
+.ui-running, .ui-idle, .ui-dot-btn, .ui-opt-rec, .ui-decision-head strong, .ui-sent {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gap-icon);
+}
+
+.ui-label {
+  display: inline-block;
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.ui-truncate {
+  line-height: 1.35;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ui-btn {
+  --btn-height: var(--h-ctrl-md);
+  --btn-bg: var(--surface-card);
+  --btn-border: var(--line-frame);
+  --btn-fg: var(--ink-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--gap-icon);
+  height: var(--btn-height);
+  padding: 0 var(--sp-2);
+  border: var(--bw-hairline) solid var(--btn-border);
+  border-radius: var(--radius-ctrl);
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  vertical-align: middle;
+  flex: none;
+  cursor: pointer;
+}
+
+.ui-btn--md { --btn-height: var(--h-ctrl-md); }
+.ui-btn--sm {
+  --btn-height: var(--h-ctrl-sm);
+  padding: 0 var(--pad-sm);
+  font-size: var(--fs-xs);
+}
+.ui-btn--icon {
+  width: var(--btn-height);
+  padding: 0;
+  font-size: var(--fs-md);
+}
+.ui-btn--block { width: 100%; }
+.ui-btn--primary { --btn-border: var(--ink-primary); }
+.ui-btn--subtle, .ui-btn--toggle {
+  --btn-border: var(--line-subtle);
+  --btn-fg: var(--ink-secondary);
+}
+
+.ui-btn--toggle.is-active, .ui-btn--pinned, .ui-btn--subtle[aria-expanded="true"] {
+  --btn-border: var(--line-strong);
+  --btn-bg: var(--surface-recessed);
+  --btn-fg: var(--ink-primary);
+  border-width: var(--bw-emphasis);
+  font-weight: 700;
+}
+:root[data-theme="dark"] :is(.ui-btn--toggle.is-active, .ui-btn--pinned, .ui-btn--subtle[aria-expanded="true"]) {
+  --btn-border: var(--ink-primary);
+  border-width: var(--bw-hairline);
+}
+
+.ui-btn--urgent { font-weight: 700; }
+
+.ui-btn:hover {
+  outline: var(--bw-hairline) solid currentColor;
+  outline-offset: calc(-1 * var(--bw-hairline));
+}
+.ui-btn:focus-visible, .ui-input:focus-within {
+  outline: var(--bw-emphasis) solid var(--ink-primary);
+  outline-offset: calc(-1 * var(--bw-tab-bar));
+}
+
+/* Read-only metadata has no control chrome. */
+.ui-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--h-tag);
+  color: var(--ink-secondary);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.ui-tag--live, .ui-running { color: var(--ink-secondary); }
+.ui-tag--info { color: var(--ink-primary); }
+.ui-tag--urgent, .ui-tag--p0 { color: var(--ink-primary); }
+.ui-tag--p1 { color: var(--ink-primary); }
+.ui-tag--bot { max-width: 25%; }
+.ui-running, .ui-idle, .ui-dot-btn {
+  flex: none;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  line-height: var(--h-ctrl-sm);
+  text-align: center;
+}
+.ui-idle { color: var(--ink-muted); }
+.ui-dot-btn {
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  color: var(--ink-primary);
+  background: transparent;
+}
+.ui-dot-btn[data-status="ring"] { color: var(--ink-muted); }
+.ui-dot-btn[data-status="running"] { color: var(--ink-secondary); }
+.ui-dot-btn:hover { text-decoration: underline; background: var(--surface-recessed); color: var(--ink-primary); }
+button:active { opacity: .72; }
+.ui-tag--icon { width: var(--h-tag); padding: 0; }
+
+/* Keep the marker slot in the intrinsic width of every option. */
+.ui-seg {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  grid-template-rows: minmax(0, 1fr);
+  border: var(--frame);
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-recessed);
+  height: var(--h-ctrl-sm);
+  overflow: hidden;
+  flex: none;
+}
+.ui-seg__btn {
+  /* Include both frame edges in the button box. The track clips the fill. */
+  margin-block: calc(-1 * var(--bw-hairline));
+  min-width: 0;
+  border: 0;
+  border-right: var(--subtle);
+  border-radius: 0;
+  padding: 0 var(--sp-1);
+  gap: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+}
+.ui-seg__btn::after {
+  content: '';
+  flex: 0 1 1.05em;
+}
+.ui-seg__btn .ui-label { flex: none; }
+.ui-seg__btn:last-child { border-right: 0; }
+.ui-seg__btn:not(.is-active) .ui-glyph { visibility: hidden; }
+.ui-seg__btn.is-active {
+  background: var(--seg-active-bg);
+  color: var(--seg-active-ink);
+}
+
+.ui-sec-bar, .ui-sec-title, .ui-sec-end {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.ui-sec-bar {
+  justify-content: space-between;
+  min-height: var(--h-ctrl-sm);
+  font-weight: 700;
+  font-size: var(--fs-sm);
+}
+.ui-sec-title { flex: 1; }
+.ui-sec-end { flex: none; }
+
+.ui-input {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  width: 100%;
+  min-width: 0;
+  height: var(--h-ctrl-md);
+  padding: 0 var(--sp-2);
+  border: var(--frame);
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-canvas);
+  font-size: var(--fs-sm);
+}
+.ui-input input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+.ui-input input::placeholder, .ui-input .ui-glyph { color: var(--ink-muted); }
+.ui-input input::-webkit-search-cancel-button { display: none; }

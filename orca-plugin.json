@@ -1,0 +1,67 @@
+{
+  "manifestVersion": 2,
+  "id": "task-hub",
+  "name": "Task Hub",
+  "version": "0.1.0",
+  "description": "Watch active Orca chats, answer questions and plan tasks with priority reminders.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "task-hub",
+        "title": "Task Hub",
+        "icon": "blocks",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "task-hub",
+        "text": "TASK HUB"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ],
+  "publisher": "tianming-liu",
+  "author": { "name": "Tianming Liu" },
+  "repository": "https://github.com/Tianming-Liu/orca-task-hub",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "cover": {
+    "path": "media/cover.png",
+    "alt": "Task Hub showing the same active sessions in light and dark modes"
+  },
+  "screenshots": [
+    {
+      "path": "media/screenshot-active-decisions.png",
+      "caption": "Decisions and quick replies",
+      "alt": "Two questions with recommended answers beside a quick reply in Active"
+    },
+    {
+      "path": "media/screenshot-tasks-themes.png",
+      "caption": "Planned tasks and reminder rules",
+      "alt": "Task scheduling controls and Rules with language and visual presets"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+:root {
+  --w-scrollbar: 6px;
+  --reply-gap: 3px;
+  --preview-height: 31px;
+  --preview-line: 15.5px;
+  --trigger-line: 15px;
+  --transcript-limit: 210px;
+  --fs-addon: 10.5px;
+  --addon-min: 24px;
+  --sp-half: 2px;
+  --sp-1: 4px;
+  --sp-1h: 6px;
+  --sp-2: 8px;
+  --sp-2h: 10px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --gap-icon: 5px;
+  --option-pad: 5px;
+  --pad-sm: 7px;
+  --pad-card-x: var(--sp-2h);
+  --w-action-col: 84px;
+  --bot-max: 140px;
+  --status-width: 8.5ch;
+  --h-tag: 18px;
+  --h-ctrl-sm: 22px;
+  --h-ctrl-md: 26px;
+  --h-tab: 32px;
+  --bw-hairline: 1px;
+  --bw-emphasis: 1.5px;
+  --bw-rail: 3px;
+  --bw-tab-bar: 2px;
+  --radius-ctrl: 0px;
+  --radius-box: 0px;
+  --fs-xs: 10px;
+  --fs-sm: 11px;
+  --fs-md: 12px;
+  --type-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', Menlo, 'PingFang SC',
+    'Hiragino Sans GB', ui-monospace, monospace;
+  --panel-limit: 960px;
+  --dialog-limit: 420px;
+}

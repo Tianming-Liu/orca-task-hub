@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-preset="checkout">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Task Hub</title>
+    <link rel="stylesheet" href="./styles/tokens.css" />
+    <link rel="stylesheet" href="./styles/presets.css" />
+    <link rel="stylesheet" href="./styles/primitives.css" />
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div id="shell" class="tui-shell">
+      <header id="header-root" class="tui-header"></header>
+      <div id="banner-root" class="tui-banner-slot" hidden></div>
+      <nav id="tabs-root" class="tui-tabs" role="tablist" aria-label="Views"></nav>
+      <div id="subbar-root" class="tui-subbar"></div>
+      <main id="viewport" class="tui-viewport" aria-live="polite"></main>
+      <footer id="footer-root" class="tui-footer"></footer>
+    </div>
+    <div id="modal-root" class="tui-modal-backdrop" hidden></div>
+    <script type="module" src="./panel.js"></script>
+  </body>
+</html>

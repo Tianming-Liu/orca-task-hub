@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="110" viewBox="0 0 540 110" role="img" aria-labelledby="title desc">
+  <title id="title">Task Hub</title>
+  <desc id="desc">在 Orca 侧栏跟进会话、答复问题、安排任务</desc>
+  <g transform="translate(0 15)" aria-hidden="true">
+    <rect width="80" height="80" rx="18" fill="#111113"/>
+    <path fill="white" d="M10 25h25v7h-9v23h-7V32h-9zm28 0h7v11h10V25h7v30h-7V43H45v12h-7z"/>
+    <circle cx="69" cy="51" r="4.25" fill="#928AFF"/>
+  </g>
+  <g font-family="system-ui, Arial, sans-serif">
+    <text x="104" y="49.5" fill="#111113" font-size="46" font-weight="700">Task Hub</text>
+    <text x="104" y="91" fill="#52525B" font-size="19">在 Orca 侧栏跟进会话、答复问题、安排任务</text>
+  </g>
+</svg>
