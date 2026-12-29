@@ -1,4 +1,6 @@
 import { assert, test } from 'orca/testing'
+// @ts-ignore The Orca test SDK omits Node's negative regexp assertion.
+import { doesNotMatch } from 'node:assert/strict'
 // @ts-ignore Orca runs tests in Node, outside the browser frame.
 import { readFileSync } from 'node:fs'
 // @ts-ignore Node types are not part of the plugin SDK.
@@ -210,7 +212,7 @@ test('L2 分桶/优先级筛选与 L4 提醒/目标档位识别准确工作', ()
 
   const activeOnly = groupTasks(taskPool, 'bucket', {
     bucketFilter: 'active',
-    priorityFilter: 'all'
+    p0p1Only: false
   })
   assert.equal(activeOnly.active.length, 2)
   assert.equal(activeOnly.allActiveCount, 4)
@@ -221,8 +223,11 @@ test('L2 分桶/优先级筛选与 L4 提醒/目标档位识别准确工作', ()
 
   const activeHigh = groupTasks(taskPool, 'bucket', {
     bucketFilter: 'active',
-    priorityFilter: 'high'
+    p0p1Only: true
   })
+  for (const [bucketFilter, count] of Object.entries({ all: 2, active: 1, today: 1, later: 0 })) {
+    assert.equal(groupTasks(taskPool, 'priority', { bucketFilter, p0p1Only: true }).active.length, count)
+  }
   assert.equal(activeHigh.active.length, 1)
   assert.equal(activeHigh.active[0].id, '2')
 
@@ -281,17 +286,17 @@ test('标题、Bot 前缀、折叠头与弹窗省略文字保留下伸部，普�
   const css = source('styles/primitives.css') + source('panel.css')
   for (const rule of css.matchAll(/([^{}]+)\{([^{}]*text-overflow: ellipsis;[^{}]*)\}/g))
     assert.match(rule[2], /line-height: 1\.35;/, rule[1])
-  assert.doesNotMatch(css, /line-height:\s*1\s*;/)
-  assert.doesNotMatch(css, /\.ui-label\s*\{[^}]*overflow:\s*hidden/)
+  doesNotMatch(css, /line-height:\s*1\s*;/)
+  doesNotMatch(css, /\.ui-label\s*\{[^}]*overflow:\s*hidden/)
   assert.match(css, /\.tui-task-head\s*\{ height: var\(--h-ctrl-sm\)/)
 })
 
 // Execute the frame with its real event listeners and the same reducer used by the worker.
-async function panel(preset = 'checkout') {
+async function panel(preset = 'checkout', settings: Snapshot['settings'] = { language: 'zh' }) {
   const unsafe = '"><img src=x onerror=oops>&\''
   const snapshot: Snapshot = {
     ...initialState(),
-    settings: { language: 'zh' },
+    settings,
     now,
     urgent: false,
     summary: '',
@@ -304,12 +309,23 @@ async function panel(preset = 'checkout') {
   type Listener = (event: unknown) => void
   const listeners = new Map<string, Listener>()
   const elements = new Map<string, { innerHTML: string; hidden: boolean }>()
+  const focusedOptions: string[] = []
   let reads = 0, replyFocus = 0
   function node(id: string) {
     return {
       innerHTML: '',
       hidden: false,
       focus() {},
+      querySelectorAll(selector: string) {
+        if (selector !== '.ui-decision-opt') return []
+        return [...this.innerHTML.matchAll(/<button[^>]+data-action="choose"[^>]*>/g)].map(([html]) => {
+          const dataset = Object.fromEntries([...html.matchAll(/data-(key|i|j)="([^"]+)"/g)]
+            .map(([, k, v]) => [k, v.replaceAll('&quot;', '"').replaceAll('&amp;', '&')]))
+          return { dataset, focus(opts: {preventScroll: boolean}) {
+            if (opts.preventScroll) focusedOptions.push(JSON.stringify([dataset.key,dataset.i,dataset.j]))
+          } }
+        })
+      },
       querySelector(selector: string) {
         if (selector === '.ui-reply-drawer textarea' && this.innerHTML.includes('data-reply='))
           return { focus() { replyFocus++ } }
@@ -357,7 +373,7 @@ async function panel(preset = 'checkout') {
       }
     }
   }
-  const code = ['envelope.js', 'panel-i18n.js', 'panel-view.js', 'panel-ui.js', 'panel.js']
+  const code = ['keys.js','envelope.js', 'panel-i18n.js', 'panel-view.js', 'panel-ui.js', 'panel.js']
     .map(source)
     .join('\n')
     .replace(/^import \{[^}]*\} from .*$/gm, '')
@@ -388,7 +404,7 @@ async function panel(preset = 'checkout') {
     fire('click', { closest: () => ({ dataset: { action, ...data } }) })
   await Promise.resolve()
   await Promise.resolve()
-  return { click, fire, html, attrs, prefs, snapshot, calls, listeners, unsafe, document, polls: () => polls, reads: () => reads, replyFocus: () => replyFocus }
+  return { focusedOptions, click, fire, html, attrs, prefs, snapshot, calls, listeners, unsafe, document, polls: () => polls, reads: () => reads, replyFocus: () => replyFocus }
 }
 
 test('可见面板在聚焦、恢复可见与定时器触发时轻量刷新，隐藏时暂停', async () => {
@@ -432,7 +448,7 @@ test('面板真实 DOM 模板隔离图标、文本与不可信数据，预设随
   assert.equal(calls.length, 0)
 })
 
-test('盯盘、计划升级、队列抽屉、排序、已读与任务分组共用事件入口', async () => {
+test('盯盘、转为任务、队列抽屉、排序、已读与任务分组共用事件入口', async () => {
   const { click, fire, html, snapshot, calls } = await panel()
   const binding = { bot: 'API Bot', chat: 'api-1' }
   await click('delete-task', { id: 'missing' })
@@ -443,7 +459,7 @@ test('盯盘、计划升级、队列抽屉、排序、已读与任务分组共�
   assert.equal(snapshot.follow, false)
   await click('refresh')
   await click('picker')
-  assert.ok(html('modal-root').includes('>计划<'))
+  assert.ok(html('modal-root').includes('>任务<'))
   await click('watch', binding)
   assert.ok(html().includes('data-action="dismiss"'))
   await click('switch-tab', { tab: 'all' })
@@ -482,10 +498,9 @@ test('盯盘、计划升级、队列抽屉、排序、已读与任务分组共�
   await click('move-task', { id, dir: '-1' })
   await click('mark-read', { id })
   await click('open-task', { id })
-  await click('reorder')
   assert.deepEqual(
-    calls.slice(-4).map((a) => a.kind),
-    ['move', 'read', 'open', 'reorder']
+    calls.slice(-2).map((a) => a.kind),
+    ['read', 'open']
   )
   await click('set-bucket', { id, bucket: 'later' })
   await click('switch-tab', { tab: 'all' })
@@ -709,7 +724,7 @@ test('双语切换、两视图拍板、选项与输入、静态标题无折叠�
   await click('open-rules')
   assert.ok(html('modal-root').includes('LANGUAGE'))
   await click('language', { language: 'zh' })
-  assert.ok(html('tabs-root').includes('计划任务'))
+  assert.ok(html('tabs-root').includes('>任务<'))
 })
 
 test('过期会话仅在挑选器可见，底栏空态不堆零值', async () => {
@@ -753,7 +768,7 @@ test('两视图操作合入顶行，只读信息无按钮外框', async () => {
     assert.ok(
       !/border|background/.test(source('styles/primitives.css').split('.ui-tag {')[1].split('}')[0])
     )
-    assert.doesNotMatch(html(), /tui-filter-bar/)
+    doesNotMatch(html(), /tui-filter-bar/)
     const filters = rows('filter-bar', 'subbar-root')
     assert.ok(filters.length)
     for (const row of filters) {
@@ -762,7 +777,7 @@ test('两视图操作合入顶行，只读信息无按钮外框', async () => {
   }
 })
 
-test('会话选择器与卡片同步普通、盯盘、计划和退回状态', async () => {
+test('会话选择器与卡片同步普通、盯盘、任务和退回状态', async () => {
   const { click, html, snapshot } = await panel()
   const c = snapshot.sessions[0]
   snapshot.sessions = [c]
@@ -931,11 +946,11 @@ test('固定两行预览、全文抽屉、中文选词保护和回复防重', as
   assert.equal(reads(), 0)
   assert.equal(replyFocus(), 1)
   assert.match(html(), /data-reply=/)
-  assert.doesNotMatch(html(), /ui-transcript/)
+  doesNotMatch(html(), /ui-transcript/)
   await click('toggle-reply', { key })
   await click('full-message', { key })
   assert.equal(reads(), 1)
-  assert.doesNotMatch(html(), /data-reply=/)
+  doesNotMatch(html(), /data-reply=/)
   await click('toggle-reply', { key })
   assert.equal(reads(), 1)
   assert.match(html(), /data-action="full-message"[^>]*aria-expanded="true"/)
@@ -947,6 +962,8 @@ test('固定两行预览、全文抽屉、中文选词保护和回复防重', as
   const enter = (extra = {}) =>
     listeners.get('viewportkeydown')!({ target, key: 'Enter', preventDefault() {}, ...extra })
   enter({ isComposing: true })
+  enter({ keyCode: 229 })
+  enter({ repeat: true })
   enter({ shiftKey: true })
   assert.equal(calls.length, 0)
   enter()
@@ -955,7 +972,7 @@ test('固定两行预览、全文抽屉、中文选词保护和回复防重', as
   assert.ok(calls[0].kind === 'reply-session' && calls[0].text === '你好')
   await click('full-message', { key })
   assert.match(html(), /data-reply=[^>]*><\/textarea>/)
-  assert.doesNotMatch(html(), /ui-transcript/)
+  doesNotMatch(html(), /ui-transcript/)
   await click('toggle-reply', { key })
   assert.ok(!html().includes('ui-reply-drawer'))
 })
@@ -1008,7 +1025,7 @@ test('两视图仅点亮聚焦未读、到期与未解除的阻塞，阻塞优�
   for (const markup of [html(), html('footer-root')]) {
     const icons = [...markup.matchAll(/<svg class="ui-glyph" data-icon="running" viewBox="0 0 16 16"[^>]*>(.*?)<\/svg>/g)]
     assert.equal(icons.length, 1)
-    assert.doesNotMatch(icons[0][0], /style=|is-blinking/)
+    doesNotMatch(icons[0][0], /style=|is-blinking/)
     const dots = [...icons[0][1].matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="1\.25" fill="currentColor" stroke="none"\/>/g)]
     assert.equal(dots.length, 8)
     dots.forEach(([, x, y], i) => {
@@ -1062,7 +1079,7 @@ test('运行点阵仅在圆点上做顺时针追逐，八个相位覆盖一个�
     assert.ok(Math.abs(Number(delay) + i * 0.11) < 0.001)
   })
   assert.match(css, /@keyframes tui-run-orbit\s*\{\s*0% \{ opacity: 1; \}\s*35% \{ opacity: 0\.45; \}\s*70%, 100% \{ opacity: 0\.14; \}/)
-  assert.doesNotMatch(css, /tui-run-blink|is-blinking|gradient|box-shadow|text-shadow/i)
+  doesNotMatch(css, /tui-run-blink|is-blinking|gradient|box-shadow|text-shadow/i)
 })
 
 test('运行槽显示当前会话的 worker 数量，底栏保留会话数，无 worker 不加括号', async () => {
@@ -1083,4 +1100,284 @@ test('运行槽显示当前会话的 worker 数量，底栏保留会话数，无
   assert.match(source('styles/tokens.css'), /--status-width: 8\.5ch;/)
   assert.match(source('styles/primitives.css'), /\.ui-dot-btn \{[^}]*white-space: nowrap;/)
   assert.ok(source('panel.css').includes('grid-template-columns: var(--status-width) minmax(0, 1fr) var(--w-action-col)'))
+})
+
+test('Decision restores the clicked option and submits once from option or note outside IME', async () => {
+  for (const option of [true, false]) {
+    const { click, listeners, snapshot, calls, focusedOptions, fire } = await panel()
+    const c = (snapshot.sessions[0] = {
+      ...snapshot.sessions[0],
+      needs: {
+        key: 'q',
+        text: '?',
+        items: [
+          {
+            number: '1',
+            title: '?',
+            eventId: 'event',
+            gist: '',
+            text: '?',
+            decisions: [
+              {
+                question: '?',
+                multi: false,
+                replies: ['A', 'B'].map((label) => ({ label, detail: '', recommended: false }))
+              }
+            ]
+          }
+        ]
+      }
+    })
+    const session = JSON.stringify([c.botName, c.chatId])
+    const key = JSON.stringify([session, 'event'])
+    await click('tray', { key: session })
+    await click('choose', { key, i: '0', j: '1', multi: 'false' })
+    assert.equal(focusedOptions.at(-1), JSON.stringify([key, '0', '1']))
+    const submit = { dataset: { action: 'submit-answer', key }, disabled: false }
+    const target = {
+      dataset: option ? { action: 'choose', key } : { answer: key },
+      closest: () => ({ querySelector: () => submit }),
+      value: 'Note'
+    }
+    if (!option) await fire('viewportinput', target)
+    let prevented = false,
+      stopped = false
+    const enter = (extra = {}) =>
+      listeners.get('viewportkeydown')!({
+        target,
+        key: 'Enter',
+        preventDefault() {
+          prevented = true
+        },
+        stopPropagation() {
+          stopped = true
+        },
+        ...extra
+      })
+    for (const flags of [
+      { keyCode: 229 },
+      { isComposing: true },
+      { shiftKey: true },
+      { repeat: true },
+      { altKey: true },
+      { key: ' ' }
+    ])
+      enter(flags)
+    assert.ok(!calls.some((a) => a.kind === 'decide'))
+    prevented = false
+    enter()
+    assert.ok(prevented && stopped)
+    assert.equal(calls.filter((a) => a.kind === 'decide').length, 1)
+    const sent = calls.at(-1)
+    assert.ok(
+      sent?.kind === 'decide' && sent.choices[0][0] === 1 && sent.note === (option ? '' : 'Note')
+    )
+  }
+})
+
+test('Other replaces REC, survives fixed selection and Skip, and submits mixed answers outside IME', async () => {
+  const { click, fire, html, snapshot, calls, listeners } = await panel()
+  const c = snapshot.sessions[0]
+  const decisions = ['Q1', 'Q2'].map((question) => ({
+    question, multi: false,
+    replies: ['A', 'Other...'].map((label) => ({ label, detail: '', recommended: label === 'A' }))
+  }))
+  c.needs = { key: 'q', text: '?', items: [
+    { number: '1', title: '?', text: '?', gist: '', eventId: 'e', decisions }
+  ] }
+  const session = JSON.stringify([c.botName, c.chatId])
+  const key = JSON.stringify([session, 'e'])
+  await click('tray', { key: session })
+  assert.equal(html().match(/ui-decision-other-input/g)?.length, 2)
+  assert.equal(html().match(/data-action="choose"/g)?.length, 2)
+  const fixed = (i: string) => click('choose', { key, i, j: '0', multi: 'false' })
+  await fixed('1')
+  const submit = { dataset: { action: 'submit-answer', key }, disabled: false }
+  const toggle = { setAttribute() {}, innerHTML: '' }
+  const row = {
+    dataset: { multi: 'false' }, parentElement: { querySelectorAll: () => [] },
+    classList: { toggle() {} }, querySelector: () => toggle
+  }
+  const target = {
+    dataset: { answer: key, i: '0' }, value: ' 自定义 ',
+    closest: (selector: string) => selector === '.ui-other' ? row : { querySelector: () => submit }
+  }
+  const before = html()
+  await fire('viewportinput', target)
+  assert.equal(html(), before)
+  assert.match(toggle.innerHTML, /data-icon="dot"/)
+  await fixed('0')
+  assert.match(html(), /value=" 自定义 "/)
+  await fixed('0')
+  assert.match(html(), /<button [^>]*disabled[^>]*data-action="submit-answer"/)
+  await fire('viewportinput', target)
+  target.value = ' '
+  await fire('viewportinput', target)
+  assert.equal(submit.disabled, true)
+  target.value = ' 自定义 '
+  await fire('viewportinput', target)
+  assert.equal(submit.disabled, false)
+  await fixed('1')
+  const enter = (flags = {}) => listeners.get('viewportkeydown')!({
+    key: 'Enter', target, preventDefault() {}, stopPropagation() {}, ...flags
+  })
+  enter({ isComposing: true })
+  enter({ keyCode: 229 })
+  assert.ok(!calls.some((a) => a.kind === 'decide'))
+  enter()
+  const sent = calls.at(-1)
+  assert.ok(sent?.kind === 'decide')
+  assert.equal(JSON.stringify(sent.choices), '[[],[0]]')
+  assert.equal(JSON.stringify(sent.other), '["自定义",""]')
+  assert.equal(sent.note, '')
+})
+
+test('任务工具栏按开放任务显示，筛选可叠加重置，移动固化智能顺序', async () => {
+  const { click, snapshot, html, prefs } = await panel()
+  const bar = () => html('subbar-root')
+  await click('switch-tab', { tab: 'all' })
+  doesNotMatch(bar(), /tui-task-tools/)
+  assert.equal((bar() + html()).match(/data-action="open-new"/g)?.length, 1)
+  assert.ok(html().includes('暂无任务。可点右上角「+ 新建任务」，或在「01 活跃会话」卡片右侧点「任务」转入。'))
+  snapshot.tasks = ['P3', 'P0', 'P1'].map((p, i) => ({
+    priority: p as Task['priority'], id: p, title: 'test-' + p, order: i + 1,
+    bucket: i === 0 ? 'today' : 'later', source: 'manual'
+  }))
+  await click('set-bucket-filter', { bucket: 'today' })
+  await click('toggle-high-priority')
+  assert.match(bar(), /tui-task-tools/)
+  assert.match(html(), /reset-task-filters/)
+  assert.match(html('footer-root'), /0\/3/)
+  await click('reset-task-filters')
+  assert.match(html(), /test-P3/)
+  assert.match(html(), /test-P0/)
+  snapshot.tasks[0].bucket = 'later'
+  await click('set-sort', { mode: 'manual' })
+  assert.match(html(), /test-P3[^]*test-P0/)
+  await click('set-sort', { mode: 'smart' })
+  assert.match(html(), /test-P0[^]*test-P1[^]*test-P3/)
+  await click('move-task', { id: 'P1', dir: '-1' })
+  assert.equal(snapshot.settings?.taskSort, 'manual')
+  assert.equal(prefs.has('orca-task-hub.sort'), false)
+  assert.match(html(), /test-P1[^]*test-P0[^]*test-P3/)
+})
+
+test('智能排序实时响应拍板、授权与到期提醒，再按优先级、目标及活跃度排序', () => {
+  const chats = [
+    sessions[0],
+    { ...sessions[1], permissionBlocked: true },
+    { ...sessions[2], needs: undefined, lastActivityAt: now }
+  ]
+  const tasks = ['P0', 'P0', 'P0', 'P3', 'P2', 'P1'].map((priority, i) => ({
+    id: String(i), order: i, priority, bucket: 'today',
+    binding: [undefined, chats[2], undefined, chats[0], chats[1]][i],
+    targetAt: i === 2 ? now + 10 : undefined,
+    reminderAt: i === 5 ? now : undefined
+  }))
+  const order = (time: number, sortMode = 'smart') =>
+    groupTasks(tasks, 'bucket', { sortMode }, chats, time).active.map((t: Task) => t.id).join('')
+  assert.equal(order(now - 1), '432105')
+  assert.equal(order(now), '543210')
+  assert.equal(order(now, 'manual'), '012345')
+})
+
+test('抽屉禁用边界移动，连续下移按第一次交换后的顺序执行', async () => {
+  const { snapshot, html, click, calls } = await panel()
+  snapshot.tasks = ['a', 'b', 'c'].map((id, i) => ({
+    id, title: 'task-' + id, order: i + 1, source: 'manual', bucket: 'today', priority: i ? 'P2' : 'P0'
+  }))
+  await click('switch-tab', { tab: 'all' })
+  await click('toggle-ops', { id: 'a' })
+  const disabled = () => Array.from(html().matchAll(/<button[^>]*data-action="move-task"[^>]*>/g),
+    ([tag]) => tag.includes('disabled'))
+  assert.deepEqual(disabled(), [true, false])
+  await click('move-task', { id: 'a', dir: '-1' })
+  await click('toggle-high-priority')
+  assert.deepEqual(disabled(), [true, true])
+  await click('move-task', { id: 'a', dir: '1' })
+  assert.equal(calls.filter(a => a.kind === 'move').length, 0)
+  await click('reset-task-filters')
+  const down = () => click('move-task', { id: 'a', dir: '1' })
+  await Promise.all([down(), down()])
+  // The delegated DOM listener does not return the asynchronous queue.
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(disabled(), [false, true])
+  assert.deepEqual(snapshot.tasks.map(t => t.order), [3, 1, 2])
+  assert.equal(snapshot.settings?.taskSort, 'manual')
+})
+
+test('面板重建不依赖本地缓存，按后端视图偏好恢复分组和排序', async () => {
+  const first = await panel()
+  await first.click('set-sort', { mode: 'manual' })
+  await first.click('set-group', { mode: 'priority' })
+  const restored = await panel('checkout', first.snapshot.settings)
+  restored.snapshot.tasks = [{
+    id: 'one', title: 'one', order: 1, source: 'manual', bucket: 'today', priority: 'P1'
+  }]
+  await restored.click('switch-tab', { tab: 'all' })
+  const bar = restored.html('subbar-root')
+  assert.match(bar, /data-mode="manual" aria-pressed="true"/)
+  assert.match(bar, /data-mode="priority" aria-pressed="true"/)
+})
+
+test('soft 暗色辅助文字在最亮的凹面背景上达到 4.5:1', () => {
+  const css = source('styles/presets.css').split('[data-preset="soft"][data-theme="dark"]')[1]
+  const luminance = (role: string) => {
+    const hex = css.match(new RegExp('--' + role + ': #([0-9a-f]{6})'))![1]
+    const rgb = [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+    return rgb.reduce((sum, v, i) => sum + [0.2126, 0.7152, 0.0722][i] *
+      (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4), 0)
+  }
+  for (const ink of ['ink-muted', 'ink-secondary'])
+    assert.ok((luminance(ink) + 0.05) / (luminance('surface-recessed') + 0.05) >= 4.5)
+})
+
+test('智能下移只交换今日相邻项，切入手动时保留稍后组所见顺序和隐藏项原序', async () => {
+  const { snapshot, click, html } = await panel()
+  snapshot.tasks = ['a', 'b', 'c', 'd', 'hidden'].map((id, i) => ({
+    id, title: 'task-' + id, source: 'manual', order: [10, 20, 30, 40, 35][i],
+    bucket: i < 2 ? 'today' : 'later',
+    priority: i === 4 ? 'P3' : i % 2 ? 'P0' : 'P1'
+  }))
+  await click('switch-tab', { tab: 'all' })
+  await click('toggle-high-priority')
+  await click('toggle-ops', { id: 'b' })
+  assert.match(html(), /task-b[^]*task-a[^]*task-d[^]*task-c/)
+  await click('move-task', { id: 'b', dir: '1' })
+  assert.equal(snapshot.settings?.taskSort, 'manual')
+  assert.match(html(), /task-a[^]*task-b[^]*task-d[^]*task-c/)
+  assert.deepEqual(snapshot.tasks.map(t => t.order), [10, 20, 40, 30, 35])
+})
+
+test('中英文会话操作、筛选、任务页和空状态统一使用任务名称', async () => {
+  for (const language of ['en', 'zh'] as const) {
+    const { click, html, snapshot } = await panel('checkout', { language })
+    const en = language === 'en'
+    const c = snapshot.sessions[0]
+    const binding = { bot: c.botName, chat: c.chatId }
+    assert.ok(html('tabs-root').includes(en ? '>TASKS<' : '>任务<'))
+    assert.ok(html('subbar-root').includes(en ? '>Task<' : '>任务<'))
+    const promote = html().match(/<button [^>]*data-action="plan"[^>]*>.*?<\/button>/)?.[0] ?? ''
+    assert.ok(promote.includes(en ? '>TASK<' : '>任务<'))
+    assert.ok(promote.includes(en ? 'title="Promote to task"' : 'title="转为任务"'))
+    assert.match(promote, /data-icon="plan"/)
+    await click('switch-tab', { tab: 'all' })
+    assert.ok(html().includes(en
+      ? 'No open tasks. Click + NEW TASK above, or click TASK on a session in 01 ACTIVE.'
+      : '暂无任务。可点右上角「+ 新建任务」，或在「01 活跃会话」卡片右侧点「任务」转入。'))
+    await click('switch-tab', { tab: 'active' })
+    await click('plan', binding)
+    assert.ok(html().includes(en ? 'title="Edit task"' : 'title="编辑任务"'))
+    await click('toggle-ops', { id: snapshot.tasks[0].id })
+    assert.ok(html().includes(en ? '>Schedule<' : '>排期<'))
+    doesNotMatch(html() + html('footer-root') + html('subbar-root'), /计划|\bPLAN\b/)
+  }
+})
+
+test('Offline cards disable both full messages and replies', async () => {
+  const { snapshot, html, listeners } = await panel()
+  snapshot.sessions = [{ ...snapshot.sessions[0], envOffline: true }]
+  listeners.get('hub.changed')!(snapshot)
+  assert.match(html(), /data-action="full-message" disabled/)
+  assert.match(html(), /data-action="toggle-reply" disabled/)
 })

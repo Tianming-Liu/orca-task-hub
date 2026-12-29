@@ -1,4 +1,6 @@
 import { assert, test } from 'orca/testing'
+// @ts-ignore The Orca test SDK omits Node's negative regexp assertion.
+import { doesNotMatch } from 'node:assert/strict'
 // @ts-ignore Tests run in Node. The plugin SDK does not bundle Node types.
 import { execFileSync } from 'node:child_process'
 // @ts-ignore Node test APIs
@@ -26,10 +28,10 @@ test('Tracked files contain no private fixtures, credentials, host identifiers o
     const name = entry.slice(entry.indexOf('\t') + 1)
     tracked.add(name)
     assert.ok(entry.startsWith('100644 ') && lstatSync(root + name).isFile(), name)
-    assert.doesNotMatch(name, /\.(?:node|exe|dll|dylib|so|zip|tar(?:\.gz)?|tgz|ttf|otf|woff2?)$/i)
+    doesNotMatch(name, /\.(?:node|exe|dll|dylib|so|zip|tar(?:\.gz)?|tgz|ttf|otf|woff2?)$/i)
     const bytes = readFileSync(root + name)
     const magic = bytes.subarray(0, 4).toString('hex')
-    assert.doesNotMatch(magic, /^(?:4d5a|7f454c46|cafebabe|feedfa(?:ce|cf)|(?:ce|cf)faedfe|504b0304|1f8b|4f54544f|00010000)/, name)
+    doesNotMatch(magic, /^(?:4d5a|7f454c46|cafebabe|feedfa(?:ce|cf)|(?:ce|cf)faedfe|504b0304|1f8b|4f54544f|00010000)/, name)
     const text = name + '\n' + bytes.toString('utf8')
     for (const pattern of privatePatterns) assert.ok(!pattern.test(text), name + ' failed ' + pattern)
     if (/^media\/.*\.png$/i.test(name)) {
@@ -38,7 +40,7 @@ test('Tracked files contain no private fixtures, credentials, host identifiers o
       assert.equal(bytes.toString('ascii', 12, 16), 'IHDR', name)
       assert.equal(bytes.readUInt32BE(16), icon ? 256 : 1600, name)
       assert.equal(bytes.readUInt32BE(20), icon ? 256 : 1000, name)
-      assert.ok(bytes.length <= (icon ? 256 : 1024) * 1024, name)
+      assert.ok(icon ? bytes.length <= 256 * 1024 : bytes.length < 500000, name)
     }
   }
   const manifest = JSON.parse(readFileSync(root + 'orca-plugin.json', 'utf8'))
@@ -54,8 +56,10 @@ test('Tracked files contain no private fixtures, credentials, host identifiers o
   assert.deepEqual(media, [
     'media/icon.png',
     'media/cover.png',
-    'media/screenshot-active-decisions.png',
-    'media/screenshot-tasks-themes.png'
+    'media/feature-01-sessions.png',
+    'media/feature-02-decisions-reply.png',
+    'media/feature-03-tasks.png',
+    'media/feature-04-sync-themes.png'
   ])
   for (const file of media) assert.ok(tracked.has(file), 'Missing tracked media: ' + file)
 })

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "task-hub",
   "name": "Task Hub",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Co-manage cross-bot sessions in one TUI sidebar: switch workspaces seamlessly, answer decisions and reply inline.",
   "engines": {
     "orca": ">=1.4.248"
@@ -41,6 +41,9 @@
     },
     {
       "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:write"
     }
   ],
   "author": { "name": "Tianming Liu" },
@@ -49,18 +52,28 @@
   "icon": "media/icon.png",
   "cover": {
     "path": "media/cover.png",
-    "alt": "Task Hub showing the same active sessions in light and dark modes"
+    "alt": "Light and dark Active panels with a pinned unread reply, a pending decision and a running remote session"
   },
   "screenshots": [
     {
-      "path": "media/screenshot-active-decisions.png",
-      "caption": "Decisions and quick replies",
-      "alt": "Two questions with recommended answers beside a quick reply in Active"
+      "path": "media/feature-01-sessions.png",
+      "caption": "Follow sessions across bots and hosts",
+      "alt": "Active filters, a pinned unread reply, two running workers on @MacStudio and separate Full message and Reply controls"
     },
     {
-      "path": "media/screenshot-tasks-themes.png",
-      "caption": "Planned tasks and reminder rules",
-      "alt": "Task scheduling controls and Rules with language and visual presets"
+      "path": "media/feature-02-decisions-reply.png",
+      "caption": "Answer questions and reply inline",
+      "alt": "A recommended rollout option and a custom answer to the second question above a quick reply draft"
+    },
+    {
+      "path": "media/feature-03-tasks.png",
+      "caption": "Plan tasks and review deadlines",
+      "alt": "Schedule and sort controls with P0–P1 enabled, a due review and an open scheduling drawer for a remote task"
+    },
+    {
+      "path": "media/feature-04-sync-themes.png",
+      "caption": "Mirror paired hosts and choose a preset",
+      "alt": "Notification rules, language, @MacStudio mirroring and an offline @CloudVM beside Checkout, Mono and Soft cards"
     }
   ]
 }

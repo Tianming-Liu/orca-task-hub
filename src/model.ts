@@ -1,7 +1,8 @@
 // @ts-ignore Share the panel's deduplication and automatic watch window.
-import { activeRows } from './panel-view.js'
+import { activeRows, groupTasks } from './panel-view.js'
 import { translate } from './i18n'
 import {
+  DEFAULT_SETTINGS,
   bindingKey,
   buckets,
   priorities,
@@ -19,28 +20,49 @@ export function lookup(sessions: Session[], b?: Binding | null) {
 
 export function apply(state: State, action: Action, sessions: Session[], now: number) {
   const tasks = state.tasks
+  function removeTask(task?: Task) {
+    if (!task) return
+    state.tasks = tasks.filter((t) => t !== task)
+    if (state.mirror) (state.removedTasks ??= []).push(task.id)
+  }
   const next = () => Math.max(0, ...tasks.map((t) => t.order)) + 1
   const create = (source: Task['source'], title: string): Task => ({
-    id: now + '-' + next(),
+    id: state.localRuntimeId
+      ? [now, state.localRuntimeId.slice(0, 8), (state.seq = (state.seq ?? 0) + 1)].join('-')
+      : now + '-' + next(),
     title,
     source,
     priority: 'P1',
     bucket: 'today',
     order: next()
   })
-  const rank = (t: Task) => {
-    const c = lookup(sessions, t.binding)
-    return c?.needs
-      ? 0
-      : [t.targetAt, t.reminderAt].some((at) => at != null && at <= now)
-        ? 1
-        : (c && state.manualUnread?.[bindingKey(c)]) || unread(t, c)
-          ? 2
-          : 3
-  }
   switch (action.kind) {
+    case 'task-sort':
+      state.settings = {
+        ...DEFAULT_SETTINGS,
+        ...state.settings,
+        taskSort: action.mode === 'manual' ? 'manual' : 'smart'
+      }
+      return
+    case 'task-group':
+      state.settings = {
+        ...DEFAULT_SETTINGS,
+        ...state.settings,
+        taskGroup: action.mode === 'priority' ? 'priority' : 'schedule'
+      }
+      return
     case 'language':
-      state.settings = { language: action.language === 'en' ? 'en' : 'zh' }
+      state.settings = {
+        ...DEFAULT_SETTINGS,
+        ...state.settings,
+        language: action.language === 'en' ? 'en' : 'zh'
+      }
+      return
+    case 'environment':
+      ;(state.environments ??= {})[action.id] = { enabled: action.enabled }
+      return
+    case 'mirror':
+      state.syncConfig = { mode: action.mode, targetEnvId: action.targetEnvId }
       return
     case 'reply-session':
     case 'decide':
@@ -64,6 +86,7 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
         })
       }
       delete state.dismissedAutoSignatures?.[key]
+      delete state.ignoredAtActivityMs?.[key]
       return
     }
     case 'watch':
@@ -78,13 +101,21 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
           if (!task.done && task.binding && bindingKey(task.binding) === key)
             apply(state, { kind: 'edit', id: task.id, edit: { binding: null } }, sessions, now)
         }
-        if (c) (state.dismissedAutoSignatures ??= {})[key] = activity(c)
+        if (c) {
+          ;(state.dismissedAutoSignatures ??= {})[key] = activity(c)
+          ;(state.ignoredAtActivityMs ??= {})[key] = c.lastActivityAt
+        }
         return
       }
       if (!c) throw Error('会话不可用')
       delete state.dismissedAutoSignatures?.[key]
+      delete state.ignoredAtActivityMs?.[key]
       if (tasks.some((t) => !t.done && t.binding && bindingKey(t.binding) === key)) return
-      const binding = { botName: c.botName, chatId: c.chatId }
+      const binding = {
+        ...(c.runtimeId ? { runtimeId: c.runtimeId } : {}),
+        botName: c.botName,
+        chatId: c.chatId
+      }
       if (action.kind === 'watch') (state.watches ??= []).push({ ...binding, title: c.title })
       else apply(state, { kind: 'create', edit: { title: c.title, binding } }, sessions, now)
       return
@@ -109,13 +140,17 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
           t.binding &&
           bindingKey(t.binding) === bindingKey(action.binding)
       )
-      if (action.kind === 'unpin') state.tasks = tasks.filter((t) => t !== existing)
+      if (action.kind === 'unpin') removeTask(existing)
       else if (!existing) {
         const c = lookup(sessions, action.binding)
         if (!c) throw Error('找不到会话')
         tasks.push({
           ...create('bot-session', c.title),
-          binding: { botName: c.botName, chatId: c.chatId },
+          binding: {
+            ...(c.runtimeId ? { runtimeId: c.runtimeId } : {}),
+            botName: c.botName,
+            chatId: c.chatId
+          },
           lastReadSignature: c.replySignature
         })
       }
@@ -149,14 +184,57 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
       }
       return
     }
+    case 'move': {
+      const { direction, id } = action
+      // Older panels sent only the clicked group.
+      const visibleGroups = 'visibleGroups' in action ? action.visibleGroups : [action.visibleIds]
+      if (!Array.isArray(visibleGroups) || (direction !== -1 && direction !== 1)) return false
+      const field = state.settings?.taskGroup === 'priority' ? 'priority' : 'bucket'
+      const open = new Map(tasks.filter((t) => !t.done).map((t) => [t.id, t]))
+      const groups = new Map<string, Task[]>()
+      const seen = new Set<string>()
+      // Validate the whole rendered snapshot before changing any order, including other groups.
+      for (const ids of visibleGroups) {
+        if (!Array.isArray(ids) || !ids.length) return false
+        const key = open.get(ids[0])?.[field]
+        if (!key || groups.has(key)) return false
+        const list: Task[] = []
+        for (const taskId of ids) {
+          const task = open.get(taskId)
+          if (!task || task[field] !== key || seen.has(taskId)) return false
+          seen.add(taskId)
+          list.push(task)
+        }
+        groups.set(key, list)
+      }
+      const task = open.get(id)
+      if (!task) return false
+      const list = groups.get(task[field])
+      if (!list) return false
+      const index = list.indexOf(task)
+      const target = index + direction
+      if (index < 0 || !list[target]) return false
+      ;[list[index], list[target]] = [list[target], list[index]]
+
+      // Switching to manual freezes every visible group in its own existing order slots.
+      for (const items of groups.values()) {
+        if (items !== list && state.settings?.taskSort === 'manual') continue
+        const slots = items.map((t) => t.order).sort((a, b) => a - b)
+        // Legacy per-bucket ties need fresh slots. Never renumber filtered-out tasks.
+        if (new Set(slots).size !== slots.length) {
+          const start = next()
+          items.forEach((t, i) => (t.order = start + i))
+        } else {
+          items.forEach((t, i) => (t.order = slots[i]))
+        }
+      }
+      state.settings = { ...DEFAULT_SETTINGS, ...state.settings, taskSort: 'manual' }
+      return true
+    }
     case 'reorder':
-      for (const bucket of buckets)
-        tasks
-          .filter((t) => !t.done && t.bucket === bucket)
-          .sort(
-            (a, b) => a.priority.localeCompare(b.priority) || rank(a) - rank(b) || a.order - b.order
-          )
-          .forEach((t, i) => (t.order = i + 1))
+      groupTasks(tasks, 'bucket', {}, sessions, now).allActive.forEach(
+        (task: Task, i: number) => (task.order = i + 1)
+      )
       return
     case 'refresh':
       return
@@ -175,29 +253,22 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
       )
         throw Error('任务无效')
       const title = lookup(sessions, t.binding)?.title || t.title
-      state.tasks = tasks.filter((x) => x !== t)
+      removeTask(t)
       state.watches = [
         ...(state.watches ?? []).filter((w) => bindingKey(w) !== key),
         { ...t.binding, title, ...(t.pinned ? { pinned: true } : {}) }
       ]
       delete state.dismissedAutoSignatures?.[key]
+      delete state.ignoredAtActivityMs?.[key]
       if (t.lastReadSignature != null) (state.reads ??= {})[key] = t.lastReadSignature
       return
     }
     case 'delete':
-      state.tasks = tasks.filter((x) => x !== t)
+      removeTask(t)
       return
     case 'read':
     case 'open': {
       if (t.binding) apply(state, { kind: 'read-session', binding: t.binding }, sessions, now)
-      return
-    }
-    case 'move': {
-      const list = tasks
-        .filter((x) => !x.done && x.bucket === t.bucket)
-        .sort((a, b) => a.order - b.order)
-      const other = list[list.indexOf(t) + action.direction]
-      if (other && !t.done) [t.order, other.order] = [other.order, t.order]
       return
     }
     case 'create':
@@ -237,7 +308,12 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
         delete t.pinned
         if (c && state.watches?.some((w) => w.pinned && bindingKey(w) === bindingKey(c)))
           t.pinned = true
-        if (c) t.binding = { botName: c.botName, chatId: c.chatId }
+        if (c)
+          t.binding = {
+            ...(c.runtimeId ? { runtimeId: c.runtimeId } : {}),
+            botName: c.botName,
+            chatId: c.chatId
+          }
         else delete t.binding
         t.lastReadSignature = c?.replySignature ?? ''
         delete t.lastNotifiedSignature
@@ -264,8 +340,9 @@ export function syncReads(state: State, current: Session[], previous: Session[],
   const old = new Map(previous.map((c) => [bindingKey(c), c]))
   for (const c of current) {
     const { worktreeId: id, hostActive: active, hostUnread: badge } = c
-    if (!id || c.stale || active == null || badge == null) continue
-    hosts[id] = { active, unread: badge }
+    if (!id || c.envOffline || c.stale || active == null || badge == null) continue
+    const hostKey = c.runtimeId ? JSON.stringify([c.runtimeId, id]) : id
+    hosts[hostKey] = { active, unread: badge }
     const key = bindingKey(c)
     const task = state.tasks.find((t) => !t.done && t.binding && bindingKey(t.binding) === key)
     const baseline = task ? task.lastReadSignature : state.reads?.[key]
@@ -274,7 +351,7 @@ export function syncReads(state: State, current: Session[], previous: Session[],
       delete state.unreadWhileActive?.[key]
       continue
     }
-    const prev = before[id]
+    const prev = before[hostKey]
     const entered = prev?.active === false && active
     const cleared = prev?.unread === true && !badge
     const protectedReply = state.unreadWhileActive?.[key]
@@ -301,19 +378,21 @@ export function evaluate(state: State, sessions: Session[], now: number) {
   for (const c of sessions) {
     const key = bindingKey(c)
     const dismissed = state.dismissedAutoSignatures?.[key]
-    if (!c.stale && dismissed && dismissed !== activity(c)) {
-      const [reply, needs, running] = JSON.parse(dismissed)
-      if (
-        reply !== c.replySignature ||
-        (c.needs && needs !== c.needs.key) ||
-        (c.running && !running)
-      )
+    if (
+      !c.stale &&
+      !c.envOffline &&
+      dismissed &&
+      c.lastActivityAt > (state.ignoredAtActivityMs?.[key] ?? 0)
+    ) {
+      const [reply, needs] = JSON.parse(dismissed)
+      if ((c.replySignature && reply !== c.replySignature) || (c.needs && needs !== c.needs.key)) {
         delete state.dismissedAutoSignatures![key]
-      else state.dismissedAutoSignatures![key] = activity(c)
+        delete state.ignoredAtActivityMs?.[key]
+      }
     }
   }
   const notices: { title: string; body: string }[] = []
-  const auth = sessions.filter((c) => c.permissionBlocked)
+  const auth = sessions.filter((c) => c.permissionBlocked && !c.envOffline)
   for (const c of auth) {
     if (!state.authNotified?.includes(bindingKey(c)))
       notices.push({
@@ -350,7 +429,7 @@ export function evaluate(state: State, sessions: Session[], now: number) {
       delete t.pendingSince
       continue
     }
-    if (c && !c.stale) {
+    if (c && !c.stale && !c.envOffline) {
       const question = (p === 'P0' || p === 'P1') && c.needs?.key
       const reply = p === 'P0' && unread(t, c) && c.replySignature
       const signature = JSON.stringify([question || '', reply || ''])
@@ -406,9 +485,11 @@ export function evaluate(state: State, sessions: Session[], now: number) {
   ].filter(Boolean)
   return {
     notices,
-    urgent: hasDue || rows.some(
-      (row: { interventionLevel: 'none' | 'block' | 'focus' }) => row.interventionLevel !== 'none'
-    ),
+    urgent:
+      hasDue ||
+      rows.some(
+        (row: { interventionLevel: 'none' | 'block' | 'focus' }) => row.interventionLevel !== 'none'
+      ),
     summary: 'TASK HUB · ' + (parts.join(' · ') || tr('今日') + ' ' + today)
   }
 }

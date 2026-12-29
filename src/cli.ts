@@ -4,7 +4,14 @@ import { stripEnvelope } from './envelope.js'
 import { execFile } from 'node:child_process'
 // @ts-ignore Node 由 Orca 的 worker 提供。
 import { env } from 'node:process'
-import { bindingKey, type Binding, type Observation, type Session } from './protocol'
+import {
+  validSessionPart,
+  validId,
+  bindingKey,
+  type Binding,
+  type Observation,
+  type Session
+} from './protocol'
 
 const defaultCli = '/Applications/Orca.app/Contents/Resources/bin/orca'
 type Execute = (
@@ -13,7 +20,7 @@ type Execute = (
   options: { timeout: number; maxBuffer: number; encoding: 'utf8' },
   callback: (error: Error | null, stdout: string) => void
 ) => unknown
-export type Run = (args: string[]) => Promise<Record<string, unknown>>
+export type Run = (args: string[], timeout?: number) => Promise<Record<string, unknown>>
 
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === 'object' && !Array.isArray(value)
@@ -24,7 +31,7 @@ const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(va
 
 export function sendMessage(run: Run, chatId: string, text: string) {
   const id = 'orca_session_id:' + chatId.replace(/^orca_session_id:/, '')
-  return run(['agent', 'send', '--id', id, '--text', text, '--json'])
+  return run(['agent', 'send', '--id', id, '--text=' + text, '--json'])
 }
 
 export function parseResult(stdout: string): Record<string, unknown> {
@@ -38,13 +45,13 @@ export function cli(
   execute: Execute = execFile,
   command = env.ORCA_CLI_COMMAND || defaultCli
 ): Run {
-  return (args) =>
+  return (args, timeout) =>
     new Promise((resolve, reject) => {
       execute(
         command,
         args,
         {
-          timeout: args[0] === 'agent' ? 12000 : 4500,
+          timeout: timeout ?? (args[0] === 'agent' ? 12000 : 4500),
           maxBuffer: 8 * 1024 * 1024,
           encoding: 'utf8'
         },
@@ -74,7 +81,7 @@ const publishedKey = 'tianming-liu.task-hub'
 const localKey = 'local.task-hub'
 const panelKeys = new WeakMap<Run, string>()
 
-async function followPanel(run: Run) {
+export async function followPanel(run: Run) {
   const open = (key: string) => run(['plugin', 'open', key, '--panel', panelId, '--json'])
   const cached = panelKeys.get(run)
   if (cached) {
@@ -92,7 +99,7 @@ async function followPanel(run: Run) {
     for (const plugin of plugins) {
       const key = str(plugin.pluginKey)
       if (plugin.status !== 'running' || !/^[a-z0-9-]+\.task-hub$/.test(key)) continue
-      if (!Array.isArray(plugin.panels) || !plugin.panels.some(p => object(p)?.id === panelId))
+      if (!Array.isArray(plugin.panels) || !plugin.panels.some((p) => object(p)?.id === panelId))
         continue
       candidates.add(key)
     }
@@ -112,8 +119,17 @@ async function followPanel(run: Run) {
   }
 }
 
-export async function openChat(run: Run, binding: Binding, follow: boolean) {
-  await run(['bot', 'chats', 'open', binding.chatId, '--bot', binding.botName, '--focus', '--json'])
+export async function openChat(run: Run, binding: Binding, follow: boolean, focus = true) {
+  bindingKey(binding)
+  await run([
+    'bot',
+    'chats',
+    'open',
+    '--chat=' + binding.chatId,
+    '--bot=' + binding.botName,
+    ...(focus ? ['--focus'] : []),
+    '--json'
+  ])
   if (follow) await followPanel(run)
 }
 
@@ -126,10 +142,9 @@ async function listItems(run: Run, bot: string) {
       'bot',
       'item',
       'list',
-      '--bot',
-      bot,
+      '--bot=' + bot,
       '--json',
-      ...(cursor ? ['--cursor', cursor] : [])
+      ...(cursor ? ['--cursor=' + cursor] : [])
     ])
     items.push(...rows(data, 'items'))
     if (cursor) cursors.add(cursor)
@@ -178,7 +193,20 @@ function workerCounts(
   return counts
 }
 
-function parseQuestion(item: Record<string, unknown>) {
+function parseReply(value: unknown) {
+  if (typeof value === 'string') {
+    const bar = value.indexOf(' | ')
+    return {
+      label: (bar < 0 ? value : value.slice(0, bar)).trim(),
+      detail: bar < 0 ? '' : value.slice(bar + 3).trim(),
+      recommended: false
+    }
+  }
+  const r = object(value)
+  return { label: str(r?.label), detail: str(r?.detail), recommended: r?.recommended === true }
+}
+
+export function parseQuestion(item: Record<string, unknown>) {
   const q = object(item.question)
   const number = String(item.number ?? item.uid ?? '?')
   return {
@@ -190,12 +218,8 @@ function parseQuestion(item: Record<string, unknown>) {
     decisions: records(q?.decisions).map((d) => ({
       question: str(d.question),
       multi: d.multi === true,
-      replies: records(d.replies)
-        .map((r) => ({
-          label: str(r.label),
-          detail: str(r.detail),
-          recommended: r.recommended === true
-        }))
+      replies: (Array.isArray(d.replies) ? d.replies : Array.isArray(d.options) ? d.options : [])
+        .map(parseReply)
         .filter((r) => r.label)
     }))
   }
@@ -246,7 +270,8 @@ export async function readSession(run: Run, chatId: string) {
 
 function hostFields(local: Record<string, unknown>[]) {
   const valid = local.filter((w) => str(w.worktreeId))
-  const home = valid.find((w) => w.botHome === true) ??
+  const home =
+    valid.find((w) => w.botHome === true) ??
     valid.find((w) => w.workspaceKind === 'folder-workspace')
   return {
     worktreeId: str((home ?? valid[0])?.worktreeId) || undefined,
@@ -267,7 +292,9 @@ export async function syncSessions(
   run: Run,
   previous: Session[],
   saved: Observation[] = [],
-  onlyBot?: string
+  onlyBot?: string,
+  runtimeId?: string,
+  remote = false
 ) {
   const observations = new Map([...saved, ...previous].map((c) => [bindingKey(c), c]))
   const degraded: string[] = []
@@ -286,19 +313,24 @@ export async function syncSessions(
     }
   }
 
-  const grouped = await Promise.all(
-    bots.value.flatMap((bot) => {
-      const name = str(bot.name)
-      if (!name) return []
-      return [loadBot(name)]
-    })
+  const names = bots.value.map((bot) => str(bot.name)).filter(validSessionPart)
+  const grouped: Session[][] = []
+  let cursor = 0
+  async function consume() {
+    while (cursor < names.length) {
+      const index = cursor++
+      grouped[index] = await loadBot(names[index])
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(names.length, remote ? 2 : names.length) }, consume)
   )
 
   async function loadBot(botName: string): Promise<Session[]> {
     const [chats, items, work] = await Promise.allSettled([
-      run(['bot', 'chats', '--bot', botName, '--json']).then((data) => rows(data, 'chats')),
+      run(['bot', 'chats', '--bot=' + botName, '--json']).then((data) => rows(data, 'chats')),
       listItems(run, botName),
-      run(['bot', 'work', 'list', '--bot', botName, '--json']).then((data) => rows(data, 'items'))
+      run(['bot', 'work', 'list', '--bot=' + botName, '--json']).then((data) => rows(data, 'items'))
     ])
     if (chats.status === 'rejected') {
       degraded.push(botName)
@@ -323,12 +355,13 @@ export async function syncSessions(
         : previous.some((c) => c.botName === botName && c.chatId === home)
     const sessions = chats.value.flatMap((chat): Session[] => {
       const chatId = str(chat.id)
-      if (!chatId || chat.closed === true) return []
+      if (!validSessionPart(chatId) || chat.closed === true) return []
       if (chat.home === true && !needsHome && !counts.has(chatId)) return []
       const title = str(chat.title) || chatId
       const lastSaid = str(chat.lastSaid)
       return [
         {
+          ...(runtimeId ? { runtimeId } : {}),
           botName,
           chatId,
           title,
@@ -424,4 +457,58 @@ export async function syncSessions(
   }
 
   return { sessions: grouped.flat(), degraded: [...new Set(degraded)].sort() }
+}
+
+export function scoped(run: Run, selector: string): Run {
+  if (selector !== 'local' && !validId(selector)) throw Error('Invalid environment')
+  return (args, timeout) =>
+    run(
+      [...args, '--environment', selector],
+      timeout ??
+        (selector === 'local'
+          ? args[0] === 'worktree' && args[1] === 'ps'
+            ? 1500
+            : undefined
+          : args[0] === 'status'
+            ? 2000
+            : (args[0] === 'agent' && args[1] !== 'list') || args.includes('open')
+              ? 8000
+              : 3500)
+    )
+}
+
+export function runtime(result: Record<string, unknown>) {
+  return str(object(result.runtime)?.runtimeId)
+}
+export async function discover(run: Run) {
+  return rows(await run(['environment', 'list', '--json']), 'environments').flatMap((e) =>
+    validId(e.id) && validId(e.runtimeId)
+      ? [
+          {
+            id: str(e.id),
+            name: str(e.name) || str(e.id),
+            runtimeId: str(e.runtimeId),
+            hostPlatform: str(e.hostPlatform)
+          }
+        ]
+      : []
+  )
+}
+
+export class Circuit {
+  failures = 0
+  retryAt = 0
+  fail(now = Date.now()) {
+    if (++this.failures >= 2)
+      this.retryAt = now + Math.min(120000, 15000 * 2 ** (this.failures - 2))
+  }
+  reset() {
+    this.retryAt = this.failures = 0
+  }
+  async probe(run: Run, id: string, now = Date.now()) {
+    if (!this.retryAt || now < this.retryAt) return false
+    if (runtime(await run(['status', '--json'])) !== id) throw Error('Runtime mismatch')
+    this.reset()
+    return true
+  }
 }

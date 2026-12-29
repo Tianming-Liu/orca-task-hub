@@ -7,65 +7,78 @@
 
 <p align="center">English · <a href="README_CN.md">简体中文</a></p>
 
-When you work across bots and project workspaces in Orca, each conversation sits under a different entry in the left sidebar. Switching windows to check on each bot breaks your train of thought, and a request can go unanswered. **Task Hub** brings watched and active sessions together in the right sidebar.
+When bots run in separate Orca workspaces and on paired hosts, checking each chat breaks your concentration. A decision can sit unanswered while you work elsewhere. **Task Hub** keeps those sessions in the right sidebar so you can answer questions, send replies and schedule follow-ups where you are.
 
-- **Manage sessions across bots and switch seamlessly.** Click a title to jump to that chat. With `FOLLOW` on, the panel follows you to the target workspace. Unread status syncs both ways with Orca’s left sidebar, and `RUN(n)` shows how many workers are running.
-- **Decide and reply without switching windows.** Expand the full message, answer multiple **Needs you** questions or send a quick reply in place. Live **Allow / Deny** alerts flag tools waiting for permission.
-- **See color only when you need to act.** Routine activity and background runs stay monochrome. Purple flags decisions and permissions. Blue marks unread replies in priority sessions and due reminders.
-- **Plan follow-ups with P0–P3 alerts.** Move a session between `NORMAL ⇄ WATCH ⇄ TASK`, then set a target time and a review reminder.
+## Overall Interface
 
-![Active sessions in light and dark modes](media/cover.png)
+![Light and dark Active panels with an unread reply, a decision and a remote run](media/cover.png)
 
-## Working in Active
+- **Intervention-Only Color** — Routine activity stays monochrome. Purple flags decisions and permissions. Blue marks important unread replies and due reminders.
+- **Progressive Session Lifecycle** — Move a conversation through `NORMAL ⇄ WATCH ⇄ TASK` as it needs more or less attention.
+- **Zero Focus Hijack** — Background refreshes and local tests leave your current window focused.
 
-**Active Watch** brings together running chats, questions and recent activity from the last 12 hours. Pin a chat to keep it in view. Open its title to jump to the conversation. With **FOLLOW** on, Task Hub attempts to reopen in the destination workspace.
+## Core Workflows
 
-**Needs you** groups related questions in one card. Review the recommended choices, change individual answers and submit even a partial response. A note is optional. For a **Quick Reply**, expand the preview, choose Reply and press Enter to send. Shift+Enter adds a line. Both actions send real messages to the selected chat.
+### 1. Cross-Bot & Cross-Host Session Co-Management
 
-**Allow / Deny permission alerts** appear at the top of Active. Click the alert to inspect the tool request and approve or deny it in Orca. Task Hub never grants permission automatically.
+![Active with Follow enabled, a pinned reply and two workers on @MacStudio](media/feature-01-sessions.png)
 
-![Inline decisions and a quick reply draft](media/screenshot-active-decisions.png)
+- In **Active**, filter by Pending, Watch or Task. Use **+ Add Session** to find a chat by host and pin it for quick access.
+- **RUN(2)** means two workers are running. Toggle the unread dot to update the read state in Orca’s sidebar too.
+- Click a title to open the chat. **Follow** asks Orca to reopen Task Hub in the destination workspace. For remote bots, you may still need to select the chat tab locally.
 
-## Planned Tasks
+### 2. Zero-Switch Inline Decisions, `Other...` & Quick Reply
 
-Promote a chat to a plan or create a standalone task. Group by schedule or priority, then expand a task to set a target, schedule a review or move it between Today, In Progress and Later. Returning a plan to Watch removes its schedule and keeps the chat.
+![Two numbered questions with a recommended choice and a custom rollout threshold above a reply draft](media/feature-02-decisions-reply.png)
 
-| Priority | Default notifications |
-| --- | --- |
-| P0 | Decisions, unread replies, targets and reviews. One follow-up after 30 minutes if still pending |
-| P1 | Decisions, targets and reviews |
-| P2 | Targets and reviews |
-| P3 | Reviews only. Excluded from unread counts |
+- Expand **Needs you** to review the recommended choices and their details. Choose **Other...** on any question to enter your own answer. Add an optional note and press Enter to submit.
+- **Full message** and **Reply** open independently. Enter sends the draft to that session. Shift+Enter inserts a line break.
+- For tool permissions, click **Auth needed** to inspect the request and choose **Allow** or **Deny** in Orca. Task Hub never grants access automatically.
 
-Open **Rules** to adjust reminders and switch visual presets. The **L1–L5 TUI hierarchy** separates tabs, filters, cards, segmented controls and dialogs. Checkout, Mono and Soft share the same layout. Add a preset by extending the CSS roles in `src/styles/presets.css` and the preset list in `src/panel-ui.js`.
+### 3. Structured Task Planning & Graded Reminders
 
-English is the default. The toolbar shows the language you can switch to, **CN** or **EN**. Rules uses the same saved preference.
+![Two rows of task controls, a due review and a remote task with scheduling controls open](media/feature-03-tasks.png)
 
-![Task scheduling and the Chinese Rules dialog](media/screenshot-tasks-themes.png)
+- Choose **Task** on a session or **+ New Task** for a standalone item. Filter by Doing, Today or Later, then narrow any view to **P0–P1**.
+- Group by schedule or priority and save Smart or Manual sorting. Expand a card to set a target or review it in 30 minutes or two hours. **To Watch** keeps the original chat on the Active watch list and deletes the task, including its schedule, notes and alias. With Mirror enabled, the deletion syncs to the other device.
+- **P0** alerts on decisions, unread replies, targets and reviews. By default, P0 sends one follow-up after 30 minutes only if a **Needs you** question remains unanswered or a new reply remains unread. **P1** covers decisions, targets and reviews. **P2** covers targets and reviews. **P3** only alerts on reviews and skips unread counts.
 
-## Install
+### 4. Paired-Host Mirror Sync & Pluggable TUI Presets
 
-Requires Orca 1.4.248 or newer. After publication, search for **Task Hub** by **tianming-liu** in the [Orca Community Marketplace](https://onorca.dev/plugins), or install from the repository.
+![Notification rules and paired hosts alongside Checkout, Mono and Soft cards](media/feature-04-sync-themes.png)
+
+- **Sessions** brings remote conversations into Active. **Mirror** shares pins, watches, ignored chats, read markers, tasks, bindings, grouping, sorting and reminder rules.
+- In **Notification rules**, adjust P0–P3 alerts and switch between EN and CN. Language, Follow and host selections stay local.
+- Preview **Checkout**, **Mono** or **Soft** without changing the layout. To add a preset, define its colors in `src/styles/presets.css` and register it in `src/panel-ui.js`.
+
+## Installation & Paired-Machine Sync Setup
+
+Use Orca 1.4.248 or later. After publication, find **Task Hub** by **tianming-liu** in the [Orca Community Marketplace](https://onorca.dev/plugins), or install from the repository.
 
 ```sh
 orca plugin install Tianming-Liu/orca-task-hub
 ```
 
-Review Orca’s trust prompt before enabling the plugin. The plugin key is `tianming-liu.task-hub`. A development install under a different key may have separate storage.
+1. Install Task Hub on both machines. On the secondary machine, pair the primary host as a remote environment in Orca.
+2. On the primary machine, click the two-slider icon in the Task Hub toolbar to open **Notification rules**. Under **Environments & Sync**, enable **Local Sync Hub**. Keep the plugin running.
+3. On the secondary machine, enable **Sessions** and **Mirror** for that host. Select one hub only. Allow a few 15-second cycles for the first sync.
 
-## Capabilities and local data
+Sync uses Orca’s paired connection without a third-party cloud. The hub creates a hidden Git repository at `~/.orca/plugin-data/task-hub-sync/hub-repo` and stores one snapshot per `runtimeId` in a worktree comment (`worktree set --comment`). Offline hosts keep their cached list and retry independently. On reconnect, a hybrid logical clock (HLC) resolves conflicts per key. Compact deletion markers prevent old records from reappearing.
 
-| Capability | Why Task Hub needs it |
+**Use trusted hosts only.** Anyone who can read worktree metadata can see task text and read markers, which may include replies. Disabling sync retains existing data. At the 128 KB compressed snapshot limit, writes pause with a warning and edits remain local.
+
+## Permissions & Development
+
+| Capability | Purpose |
 | --- | --- |
-| `storage:own` | Persist tasks, watches, read markers, language and reminder rules |
-| `notifications:show` | Display local alerts for permissions, replies and deadlines |
-| `agent:read` | Listen for agent status changes and refresh the session list |
+| `storage:own` | Save tasks, watches, read markers and preferences |
+| `notifications:show` | Show local alerts for permissions, replies and deadlines |
+| `agent:read` | Track agent status and refresh sessions |
+| `workspace:write` | Open a remote bot’s workspace on this client when you click its title |
 
-Task Hub runs as a trusted Node worker with your account’s access. It uses the local Orca CLI to read chats, synchronize read status, open workspaces and send your replies. The panel stores its preset and grouping locally. The worker uses `ORCA_CLI_COMMAND` when provided and otherwise looks for the CLI in the macOS Orca app.
+Review Orca’s trust prompt. Task Hub runs as a trusted Node worker with your account’s access and uses the local Orca CLI to read chats, sync unread state and send your replies.
 
-## Local development
-
-Edit the worker in `src/worker.ts` or the HTML panel in `src/panel.html` and its sibling modules. From the repository root, run the following checks with the Orca CLI. Stage new media before testing so the privacy test can inspect tracked files. The last command reads committed HEAD.
+Run these checks from the repository root. Stage new images first so the privacy test scans their bytes. The release entry uses committed HEAD.
 
 ```sh
 orca plugin validate .

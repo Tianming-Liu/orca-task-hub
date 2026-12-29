@@ -91,6 +91,11 @@ button, input, select {
   font-size: var(--fs-md);
 }
 .ui-btn--block { width: 100%; }
+.ui-btn--create {
+  --btn-border: var(--ink-primary);
+  font-weight: 600;
+  margin-left: auto;
+}
 .ui-btn--primary { --btn-border: var(--ink-primary); }
 .ui-btn--subtle, .ui-btn--toggle {
   --btn-border: var(--line-subtle);
@@ -151,7 +156,7 @@ button, input, select {
   background: transparent;
 }
 .ui-dot-btn[data-status="ring"] { color: var(--ink-muted); }
-.ui-dot-btn[data-status="running"] { color: var(--ink-secondary); }
+.ui-dot-btn[data-status="running"] { color: var(--ink-secondary); gap: var(--sp-1h); }
 .ui-dot-btn:hover { text-decoration: underline; background: var(--surface-recessed); color: var(--ink-primary); }
 button:active { opacity: .72; }
 .ui-tag--icon { width: var(--h-tag); padding: 0; }

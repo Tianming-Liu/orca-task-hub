@@ -1,3 +1,5 @@
+import { bindingKey } from './keys.js'
+export { bindingKey }
 import { stripEnvelope } from './envelope.js'
 
 export const PRIORITIES = ['P0', 'P1', 'P2', 'P3']
@@ -36,10 +38,6 @@ export const RULE_NOTES = {
   P1: '待拍板与到期提醒',
   P2: '目标与回看到期提醒',
   P3: '静音免扰 · 仅回看到期'
-}
-
-export function bindingKey(binding) {
-  return JSON.stringify([binding.botName, binding.chatId])
 }
 
 export function lookupSession(sessions, binding) {
@@ -158,7 +156,7 @@ export function computeTelemetry(snapshot) {
   let liveRunning = 0
   const botSet = new Set()
   for (const s of sessions) {
-    botSet.add(s.botName)
+    botSet.add(JSON.stringify([s.runtimeId, s.botName]))
     if (s.needs) liveNeeds++
     if (s.running) liveRunning++
   }
@@ -180,24 +178,39 @@ export function computeTelemetry(snapshot) {
   }
 }
 
-export function groupTasks(tasks, mode = 'bucket', filters = {}) {
-  const { bucketFilter = 'all', priorityFilter = 'all' } = filters
-  const matchesFilter = (t) => {
-    if (bucketFilter && bucketFilter !== 'all' && t.bucket !== bucketFilter) return false
-    if (priorityFilter === 'high' && t.priority !== 'P0' && t.priority !== 'P1') return false
-    if (
-      priorityFilter &&
-      priorityFilter !== 'all' &&
-      priorityFilter !== 'high' &&
-      t.priority !== priorityFilter
-    ) {
-      return false
-    }
-    return true
-  }
+export function matchesTask(t, { bucketFilter = 'all', p0p1Only = false }) {
+  return (
+    !t.done &&
+    (bucketFilter === 'all' || t.bucket === bucketFilter) &&
+    (!p0p1Only || t.priority === 'P0' || t.priority === 'P1')
+  )
+}
 
-  const allActive = tasks.filter((t) => !t.done).sort((a, b) => a.order - b.order)
-  const active = allActive.filter(matchesFilter)
+export function groupTasks(tasks, mode = 'bucket', filters = {}, sessions = [], now = Date.now()) {
+  const { sortMode = 'smart' } = filters
+  const allActive = tasks.filter((t) => !t.done)
+  if (sortMode === 'manual') {
+    allActive.sort((a, b) => a.order - b.order)
+  } else {
+    const byKey = new Map(sessions.map((c) => [bindingKey(c), c]))
+    const ranks = new Map(
+      allActive.map((t) => {
+        const c = t.binding && byKey.get(bindingKey(t.binding))
+        const urgent =
+          c?.needs || c?.permissionBlocked || (t.reminderAt != null && t.reminderAt <= now)
+        return [t, { urgent: urgent ? 1 : 0, activity: c?.lastActivityAt ?? 0 }]
+      })
+    )
+    allActive.sort(
+      (a, b) =>
+        ranks.get(b).urgent - ranks.get(a).urgent ||
+        a.priority.localeCompare(b.priority) ||
+        (a.targetAt ?? Infinity) - (b.targetAt ?? Infinity) ||
+        ranks.get(b).activity - ranks.get(a).activity ||
+        a.order - b.order
+    )
+  }
+  const active = allActive.filter((t) => matchesTask(t, filters))
   const done = tasks.filter((t) => t.done).sort((a, b) => a.order - b.order)
   const keys = mode === 'priority' ? PRIORITIES : BUCKETS
   const groups = keys
@@ -207,7 +220,7 @@ export function groupTasks(tasks, mode = 'bucket', filters = {}) {
       items: active.filter((t) => (mode === 'priority' ? t.priority === key : t.bucket === key))
     }))
     .filter((g) => g.items.length > 0)
-  return { active, allActiveCount: allActive.length, done, groups }
+  return { active, allActive, allActiveCount: allActive.length, done, groups }
 }
 
 export function detectReminderPreset(reminderAt, now = Date.now()) {
@@ -260,22 +273,35 @@ export function decisionPrompt(item) {
 // Both tabs and the worker use the same read receipts and decision acknowledgments.
 export function cardState(s, c, task, pinned = !!task?.pinned) {
   const key = c && bindingKey(c)
-  const fresh = !task?.done && Boolean(
-    s.manualUnread?.[key] || isTaskUnread(task || { lastReadSignature: s.reads?.[key] }, c)
-  )
+  const fresh =
+    !task?.done &&
+    Boolean(s.manualUnread?.[key] || isTaskUnread(task || { lastReadSignature: s.reads?.[key] }, c))
   const items = c?.needs?.items
-  const decisions = task?.done ? [] : (items || []).filter(
-    (item) => !s.sent?.includes(JSON.stringify([key, item.eventId]))
-  )
+  const decisions = task?.done
+    ? []
+    : (items || []).filter((item) => !s.sent?.includes(JSON.stringify([key, item.eventId])))
   const hasDecision = !task?.done && (items ? decisions.length > 0 : !!c?.needs)
-  const dueNow = !task?.done && [task?.reminderAt, task?.targetAt].some(
-    (at) => at != null && at <= s.now
-  )
+  const dueNow =
+    !task?.done && [task?.reminderAt, task?.targetAt].some((at) => at != null && at <= s.now)
   const focusedUnread = fresh && (pinned || task?.priority === 'P0' || task?.priority === 'P1')
-  const interventionLevel = hasDecision || (!task?.done && c?.permissionBlocked)
-    ? 'block'
-    : focusedUnread || dueNow ? 'focus' : 'none'
-  return { c, task, fresh, pinned, decisions, hasDecision, dueNow, focusedUnread, interventionLevel }
+  const interventionLevel = c?.envOffline
+    ? 'none'
+    : hasDecision || (!task?.done && c?.permissionBlocked)
+      ? 'block'
+      : focusedUnread || dueNow
+        ? 'focus'
+        : 'none'
+  return {
+    c,
+    task,
+    fresh,
+    pinned,
+    decisions,
+    hasDecision,
+    dueNow,
+    focusedUnread,
+    interventionLevel
+  }
 }
 
 export function activeRows(s) {
@@ -285,7 +311,11 @@ export function activeRows(s) {
   function add(binding, kind, task, pinned = false) {
     const key = bindingKey(binding)
     if (rows.has(key)) return
-    const c = sessions.get(key) || { ...binding, stale: true }
+    const c = sessions.get(key) || {
+      ...binding,
+      stale: true,
+      envOffline: Boolean(binding.runtimeId && binding.runtimeId !== s.localRuntimeId)
+    }
     const card = cardState(s, c, task, pinned)
     rows.set(key, {
       ...card,

@@ -1,6 +1,9 @@
+import { decodeKey } from './keys.js'
 import { translatePanel } from './panel-i18n.js'
 const english = () => state.snapshot?.settings?.language !== 'zh'
 const tr = (text) => translatePanel(text, english())
+const taskLabel = () => tr('任务').toUpperCase()
+const tasksLabel = () => (english() ? 'TASKS' : '任务')
 const localDue = (value) =>
   value.replace(
     /目标|回看|已到期/g,
@@ -27,6 +30,7 @@ import {
   formatDue,
   formatSyncTime,
   groupTasks,
+  matchesTask,
   cardState,
   lookupSession,
   sessionMessage,
@@ -47,7 +51,6 @@ import {
 } from './panel-ui.js'
 
 const STORAGE_PRESET_KEY = 'orca-task-hub.preset'
-const STORAGE_GROUP_KEY = 'orca-task-hub.group'
 
 function readPref(key, fallback) {
   try {
@@ -72,9 +75,9 @@ const state = {
   syncing: false,
   error: '',
   tab: 'active',
-  groupMode: readPref(STORAGE_GROUP_KEY, 'bucket'), // 'bucket' | 'priority'
+  visibleGroups: [],
   bucketFilter: 'all', // 'all' | 'today' | 'active' | 'later'
-  priorityFilter: 'all', // 'all' | 'high'
+  p0p1Only: false,
   showDone: false,
   expandedOpsId: '',
   filter: 'all',
@@ -90,7 +93,6 @@ const state = {
 
 if (!PRESETS.includes(state.preset)) state.preset = 'checkout'
 document.documentElement.dataset.preset = state.preset
-if (!['bucket', 'priority'].includes(state.groupMode)) state.groupMode = 'bucket'
 
 const els = {
   header: document.getElementById('header-root'),
@@ -144,9 +146,11 @@ async function runAction(action, { closeModal = false, isRefresh = false } = {})
     if (closeModal) state.modal = null
     if (action.kind === 'create') {
       state.tab = 'all'
-      state.bucketFilter = state.priorityFilter = 'all'
+      state.bucketFilter = 'all'
+      state.p0p1Only = false
     }
     renderAll({ preserveModal: !closeModal })
+    return next
   } catch (err) {
     const msg =
       !english() && err?.message
@@ -276,7 +280,7 @@ function renderTabs() {
   const m = computeTelemetry(state.snapshot)
   const tabs = [
     ['active', tr('活跃会话'), activeRows(state.snapshot).length],
-    ['all', tr('计划任务'), m.activeTaskCount]
+    ['all', tasksLabel(), m.activeTaskCount]
   ]
   els.tabs.innerHTML = tabs
     .map(([id, name, count], index) => {
@@ -290,13 +294,31 @@ function renderTabs() {
     .join('')
 }
 
+function sessionDataFor(b) {
+  return { bot: b.botName, chat: b.chatId, ...(b.runtimeId ? { runtime: b.runtimeId } : {}) }
+}
+
+function fromButton(el) {
+  const { bot, chat, runtime } = el.dataset
+  return { botName: bot, chatId: chat, ...(runtime ? { runtimeId: runtime } : {}) }
+}
+
+function envLabel(b) {
+  if (!b?.runtimeId || b.runtimeId === state.snapshot.localRuntimeId) return ''
+  const name =
+    state.snapshot.hosts?.find((h) => h.runtimeId === b.runtimeId)?.name ||
+    b.envName ||
+    b.runtimeId.slice(0, 8)
+  return '@' + name + ' · '
+}
+
 function cardTitle(text, binding, task) {
   if (!binding) return `<span class="tui-title ui-truncate">${esc(text)}</span>`
   const data = task
     ? `data-id="${esc(task.id)}"`
-    : `data-bot="${esc(binding.botName)}" data-chat="${esc(binding.chatId)}"`
+    : `data-bot="${esc(binding.botName)}" data-chat="${esc(binding.chatId)}" data-runtime="${esc(binding.runtimeId || '')}"`
   return `<button type="button" class="tui-title" data-action="${task ? 'open-task' : 'open-session'}"
-      ${data} title="${esc(text)} — ${esc(tr('点击跳转到侧聊'))}"><span class="tui-bot ui-truncate">${esc(binding.botName)}</span> / ${label(text, 'ui-truncate')}${glyph('external')}</button>`
+      ${data} title="${esc(envLabel(binding) + text)} — ${esc(tr('点击跳转到侧聊'))}">${envLabel(binding) ? label(envLabel(binding), 'ui-truncate tui-host') : ''}<span class="tui-bot ui-truncate">${esc(binding.botName)}</span> / ${label(text, 'ui-truncate')}${glyph('external')}</button>`
 }
 
 function renderTaskCard(task, snapshot) {
@@ -308,7 +330,7 @@ function sessionRow(card, snapshot) {
   const { c, task, fresh, pinned, decisions, focusedUnread, interventionLevel } = card
   const intervention = interventionLevel === 'none' ? '' : ' is-intervention-' + interventionLevel
   const binding = task ? task.binding : c
-  const data = task ? { id: task.id } : { bot: c.botName, chat: c.chatId }
+  const data = task ? { id: task.id } : sessionDataFor(c)
   const open = task && state.expandedOpsId === task.id
   const inTasks = state.tab === 'all'
   const check =
@@ -320,9 +342,10 @@ function sessionRow(card, snapshot) {
           data: { ...data, done: !task.done }
         })
       : ''
-  const sessionData = binding && { bot: binding.botName, chat: binding.chatId }
-  const status =
-    !c || task?.done
+  const sessionData = binding && sessionDataFor(binding)
+  const status = c?.envOffline
+    ? label(english() ? 'OFFLINE' : '离线', 'tui-offline')
+    : !c || task?.done
       ? ''
       : unreadDot(
           'toggle-unread',
@@ -367,10 +390,10 @@ function sessionRow(card, snapshot) {
           expanded: open,
           suffix: open ? 'up' : 'down',
           variant: 'subtle',
-          title: tr(open ? '收起操作抽屉' : '展开快捷操作抽屉')
+          title: tr(open ? '收起操作抽屉' : inTasks ? '展开快捷操作抽屉' : '编辑任务')
         }
       )
-    : button('plan', tr('计划'), { small: true, symbol: 'plan', data })
+    : button('plan', taskLabel(), { title: tr('转为任务'), small: true, symbol: 'plan', data })
   const due = ['reminderAt', 'targetAt']
     .filter((field) => task?.[field] != null)
     .map((field) => formatDue(task[field], snapshot.now, field))
@@ -399,8 +422,8 @@ function sessionRow(card, snapshot) {
         key
           ? `<div class="ui-preview">${preview}
             <div class="ui-preview-actions">
-              <button type="button" class="ui-reply-link" data-action="full-message" data-key="${esc(key)}" aria-expanded="${expanded}">${glyph(expanded ? 'up' : 'down')}${expanded ? (english() ? 'Hide message' : '收起全文') : english() ? 'Full message' : '展开全文'}</button>
-              <button type="button" class="ui-reply-link" data-action="toggle-reply" data-key="${esc(key)}" aria-expanded="${replying}">${glyph(replying ? 'up' : 'down')}${replying ? (english() ? 'Hide reply' : '收起回复') : english() ? 'Reply' : '回复'}</button>
+              <button type="button" class="ui-reply-link" data-action="full-message" ${c.envOffline ? 'disabled' : ''} data-key="${esc(key)}" aria-expanded="${expanded}">${glyph(expanded ? 'up' : 'down')}${expanded ? (english() ? 'Hide message' : '收起全文') : english() ? 'Full message' : '展开全文'}</button>
+              <button type="button" class="ui-reply-link" data-action="toggle-reply" ${c.envOffline ? 'disabled' : ''} data-key="${esc(key)}" aria-expanded="${replying}">${glyph(replying ? 'up' : 'down')}${replying ? (english() ? 'Hide reply' : '收起回复') : english() ? 'Reply' : '回复'}</button>
             </div></div>`
           : preview
       }
@@ -408,13 +431,13 @@ function sessionRow(card, snapshot) {
       ${due ? `<div class="tui-due">${due}</div>` : ''}
     </div>
     ${
-      !task?.done && c?.permissionBlocked
-        ? `<button class="ui-auth-addon" data-action="open-session" data-bot="${esc(c.botName)}" data-chat="${esc(c.chatId)}">
+      !task?.done && !c?.envOffline && c?.permissionBlocked
+        ? `<button class="ui-auth-addon" data-action="open-session" data-bot="${esc(c.botName)}" data-chat="${esc(c.chatId)}" data-runtime="${esc(c.runtimeId || '')}">
       <strong>${glyph('diamond')}${english() ? 'Auth needed' : '待授权'}</strong><span>${c.toolName ? esc(c.toolName) + ' · ' : ''}${english() ? 'Waiting for tool approval (click to open)' : '等待权限确认（点击跳转放行）'}</span>${glyph('external')}</button>`
         : ''
     }
-    ${expanded || replying ? replyDrawer(c, key, expanded, replying) : ''}
-    ${decisionAddon(c, decisions)}
+    ${!c?.envOffline && (expanded || replying) ? replyDrawer(c, key, expanded, replying) : ''}
+    ${c?.envOffline ? '' : decisionAddon(c, decisions)}
     ${key && state.receipts.has(key) ? `<div class="ui-sent ui-decision-sent" role="status">${glyph('check')}<strong>${english() ? 'SENT' : '已发送'}</strong> · ${english() ? 'Bot running…' : 'Bot 处理中…'}</div>` : ''}
     ${open ? renderTaskOps(task, snapshot.now) : ''}
   </article>`
@@ -444,17 +467,25 @@ function renderTaskOps(task, now) {
       [tr('提醒'), timeSegment(true, detectReminderPreset(task.reminderAt, now), id)],
       [tr('目标'), timeSegment(false, detectTargetPreset(task.targetAt), id)]
     )
+  const ids = visibleGroup(id)
+  const move = (dir, name, icon) =>
+    button('move-task', tr(name), {
+      icon,
+      data: { id, dir },
+      small: true,
+      disabled: !ids[ids.indexOf(id) + dir]
+    })
   const key = (action, text, icon, data = {}, variant = '') =>
     button(action, text, { icon, data: { id, ...data }, small: true, variant })
   return `
     <div class="tui-ops" role="region" aria-label="${tr('任务快捷操作抽屉')}">
       ${rows.map(([name, control]) => `<div class="tui-ops-row">${label(name)}${control}</div>`).join('')}
       <div class="tui-ops-actions">
-        ${done ? '' : key('move-task', tr('上移'), 'raise', { dir: -1 }) + key('move-task', tr('下移'), 'lower', { dir: 1 })}
+        ${done ? '' : move(-1, '上移', 'raise') + move(1, '下移', 'lower')}
         ${state.tab === 'all' ? '' : key('toggle-done', done ? tr('恢复') : tr('完成'), done ? 'restore' : 'check', { done: !done })}
         ${key('edit-task', tr('编辑'), 'edit')}
         ${!done && task.binding ? key('to-watch', tr('退回盯盘'), 'back') : ''}
-        ${key('delete-task', tr('删除计划'), 'close', {}, 'urgent')}
+        ${key('delete-task', tr('删除任务'), 'close', {}, 'urgent')}
       </div>
     </div>`
 }
@@ -468,8 +499,8 @@ async function toggleMessage(key) {
     state.drawer = null
     return renderViewport()
   }
-  const [botName, chatId] = JSON.parse(key)
-  return loadTranscript(key, { botName, chatId })
+  const binding = decodeKey(key)
+  return loadTranscript(key, binding)
 }
 
 async function loadTranscript(key, binding) {
@@ -492,31 +523,83 @@ function replyDrawer(c, key, expanded, replying) {
   const busy = state.sending.has(key)
   return `<div class="ui-reply-drawer">
     ${expanded ? `<div class="ui-transcript" tabindex="0">${esc(text === undefined ? tr('加载中…') : text || (english() ? 'Preview · ' : '摘要 · ') + (c.lastSaid || c.lastAsked || '—'))}</div>` : ''}
-    ${replying ? `<div class="tui-answer">${glyph('right')}<textarea rows="1" data-reply="${esc(key)}" ${busy ? 'disabled' : ''} placeholder="${english() ? 'Reply · Enter to send' : '输入回复 · Enter 发送'}">${esc(state.drafts.get(key) || '')}</textarea>
-    ${busy ? tag(tr('提交中…')) : button('reply-session', english() ? 'SEND' : '发送', { icon: 'enter', small: true, data: { key } })}</div>` : ''}</div>`
+    ${
+      replying
+        ? `<div class="tui-answer">${glyph('right')}<textarea rows="1" data-reply="${esc(key)}" ${busy ? 'disabled' : ''} placeholder="${english() ? 'Reply · Enter to send' : '输入回复 · Enter 发送'}">${esc(state.drafts.get(key) || '')}</textarea>
+    ${busy ? tag(tr('提交中…')) : button('reply-session', english() ? 'SEND' : '发送', { icon: 'enter', small: true, data: { key } })}</div>`
+        : ''
+    }</div>`
 }
 
 async function sendReply(key) {
   const text = state.drafts.get(key)?.trim()
   if (!text || state.sending.has(key)) return
-  const [botName, chatId] = JSON.parse(key)
+  const binding = decodeKey(key)
   state.sending.add(key)
   renderViewport()
   try {
-    await runAction({ kind: 'reply-session', binding: { botName, chatId }, text })
+    await runAction({ kind: 'reply-session', binding, text })
   } finally {
     state.sending.delete(key)
     renderViewport()
   }
 }
 
+function isOther(reply) {
+  return /^(other|其他)(?:\.{3}|…)?$/i.test(reply.label.trim())
+}
+
 function recommendedChoices({ replies, multi }) {
-  const indexes = replies.flatMap((reply, i) => reply.recommended ? [i] : [])
+  const indexes = replies.flatMap((reply, i) => (reply.recommended && !isOther(reply) ? [i] : []))
   return multi ? indexes : indexes.slice(0, 1)
 }
 
-function canSubmitAnswer({ choices, note }) {
-  return choices.some((selected) => selected.length > 0) || note.trim().length > 0
+function canSubmitAnswer({ choices, other, note }) {
+  return (
+    choices.some((selected) => selected.length > 0) ||
+    other.some((o) => o.selected && o.text.trim()) ||
+    note.trim().length > 0
+  )
+}
+
+function otherRow(draft, key, i, multi) {
+  const { selected, text } = draft.other[i]
+  const hint = english() ? 'Other...' : '其他（自定义输入）...'
+  return `<div class="ui-btn ui-btn--sm ui-btn--toggle ui-decision-opt ui-other${selected ? ' is-active is-selected' : ''}"
+    data-action="other" data-multi="${multi}">
+    <button class="ui-btn ui-other-toggle" type="button" aria-label="${hint}" aria-pressed="${selected}">${glyph(multi ? (selected ? 'square' : 'box') : selected ? 'dot' : 'ring')}</button>
+    <input type="text" class="ui-decision-other-input" data-answer="${esc(key)}" data-i="${i}"
+      value="${esc(text)}" placeholder="${hint}" aria-label="${hint}">
+  </div>`
+}
+
+// Keep the live input and its IME composition intact while switching selection.
+function selectOther(input, selected) {
+  const { answer, i } = input.dataset
+  const draft = state.answers.get(answer)
+  if (draft.other[i].selected === selected) return
+  draft.other[i].selected = selected
+  const row = input.closest('.ui-other')
+  const multi = row.dataset.multi === 'true'
+  if (!multi && selected) {
+    draft.choices[i] = []
+    for (const fixed of row.parentElement.querySelectorAll('button.is-selected')) {
+      fixed.classList.remove('is-active', 'is-selected')
+      fixed.setAttribute('aria-pressed', 'false')
+      fixed.querySelector('.ui-glyph').outerHTML = glyph('ring')
+    }
+  }
+  row.classList.toggle('is-active', selected)
+  row.classList.toggle('is-selected', selected)
+  const toggle = row.querySelector('button')
+  toggle.setAttribute('aria-pressed', String(selected))
+  toggle.innerHTML = glyph(multi ? (selected ? 'square' : 'box') : selected ? 'dot' : 'ring')
+  updateSubmit(input, draft)
+}
+
+function updateSubmit(input, draft) {
+  const submit = input.closest('.ui-decision-body').querySelector('[data-action="submit-answer"]')
+  if (submit) submit.disabled = !canSubmitAnswer(draft)
 }
 
 function decisionAddon(c, pending) {
@@ -535,27 +618,33 @@ function decisionAddon(c, pending) {
               const key = keyFor(item)
               const draft = state.answers.get(key) || {
                 choices: item.decisions.map(recommendedChoices),
+                other: item.decisions.map(() => ({ selected: false, text: '' })),
                 note: ''
               }
               state.answers.set(key, draft)
               const questions = item.decisions
                 .map((d, i) => {
-                  const index = item.decisions.length > 1
-                    ? `<span class="ui-q-idx">${String(i + 1).padStart(2, '0')}</span>`
-                    : ''
-                  const options = d.replies.map((r, j) =>
-                    button('choose', r.label, {
-                      small: true,
-                      radio: !d.multi,
-                      detail: r.detail,
-                      recommendation: r.recommended ? tr('推荐') : '',
-                      pressed: draft.choices[i].includes(j),
-                      data: { key, i, j, multi: d.multi }
-                    })
-                  ).join('')
+                  const index =
+                    item.decisions.length > 1
+                      ? `<span class="ui-q-idx">${String(i + 1).padStart(2, '0')}</span>`
+                      : ''
+                  const options = d.replies
+                    .map((r, j) =>
+                      isOther(r)
+                        ? ''
+                        : button('choose', r.label, {
+                            small: true,
+                            radio: !d.multi,
+                            detail: r.detail,
+                            recommendation: r.recommended ? tr('推荐') : '',
+                            pressed: draft.choices[i].includes(j),
+                            data: { key, i, j, multi: d.multi }
+                          })
+                    )
+                    .join('')
                   return `<div class="ui-decision-group">
                     <strong>${index}${esc(d.question)}</strong>
-                    <div class="ui-decision-opts">${options}</div>
+                    <div class="ui-decision-opts">${options}${otherRow(draft, key, i, d.multi)}</div>
                   </div>`
                 })
                 .join('')
@@ -565,7 +654,7 @@ function decisionAddon(c, pending) {
         ${gist ? `<small class="ui-decision-gist">${esc(gist)}</small>` : ''}
         ${questions || (item.text !== gist ? esc(item.text || item.title) : '')}
         <div class="tui-answer">
-          <div class="ui-input">${glyph('right')}<input data-answer="${esc(key)}"
+          <div class="ui-input">${glyph('right')}<input class="ui-decision-note" data-answer="${esc(key)}"
             value="${esc(draft.note)}" placeholder="${tr(questions ? '可选补充说明…' : '输入回复…')}"></div>
           ${
             state.sending.has(key)
@@ -591,18 +680,26 @@ function renderActive(s) {
     (r) =>
       state.filter === 'all' || (state.filter === 'pending' ? r.pending : r.kind === state.filter)
   )
+  const field = s.settings?.taskGroup === 'priority' ? 'priority' : 'bucket'
+  const groups = new Map()
+  for (const { task } of rows) {
+    if (!task) continue
+    if (!groups.has(task[field])) groups.set(task[field], [])
+    groups.get(task[field]).push(task.id)
+  }
+  state.visibleGroups = [...groups.values()]
   els.subbar.innerHTML = `<div class="tui-filter-bar">
     ${[
       ['all', tr('全部')],
       ['pending', tr('待处理')],
       ['watch', tr('仅盯盘')],
-      ['task', tr('已转计划')]
+      ['task', tr('任务')]
     ]
       .map(([filter, name]) =>
         button('filter', name, { small: true, pressed: state.filter === filter, data: { filter } })
       )
       .join('')}
-    ${button('picker', tr('加入会话'), { icon: 'plus', small: true, variant: 'primary' })}
+    ${button('picker', tr('加入会话'), { icon: 'plus', small: true, variant: 'create' })}
   </div>`
   return `<div class="tui-list">${
     rows.map((r) => sessionRow(r, s)).join('') ||
@@ -615,22 +712,34 @@ function pickerRows(query) {
   const q = query.trim().toLowerCase()
   return (
     state.snapshot.sessions
-      .filter((c) =>
-        [c.botName, c.title, c.lastSaid, c.lastAsked].join(' ').toLowerCase().includes(q)
+      .filter(
+        (c) =>
+          (!state.modal?.host ||
+            state.modal.host === (c.runtimeId || state.snapshot.localRuntimeId)) &&
+          [envLabel(c), c.botName, c.title, c.lastSaid, c.lastAsked]
+            .join(' ')
+            .toLowerCase()
+            .includes(q)
       )
       .map((c) => {
-        const data = { bot: c.botName, chat: c.chatId }
+        const data = sessionDataFor(c)
         const row = active.get(bindingKey(c))
         const task = row?.task
         return `<div class="tui-session-row">
-      <div>${tag(c.botName, 'bot')} ${esc(c.title)}</div>
+      <div>${esc(envLabel(c))}${tag(c.botName, 'bot')} ${esc(c.title)}</div>
       <div class="tui-filter-bar">${
         task
-          ? tag(task.priority + ' · ' + tr('已计划'), task.priority.toLowerCase())
+          ? tag(task.priority + ' · ' + taskLabel(), task.priority.toLowerCase())
           : (row
               ? tag(tr('盯盘'), 'info', 'star')
               : button('watch', tr('盯盘'), { icon: 'plus', small: true, data })) +
-            button('plan', tr('计划'), { icon: 'plus', small: true, variant: 'primary', data })
+            button('plan', taskLabel(), {
+              title: tr('转为任务'),
+              icon: 'plus',
+              small: true,
+              variant: 'primary',
+              data
+            })
       }</div>
     </div>`
       })
@@ -642,23 +751,87 @@ function taskList(tasks, snapshot) {
   return `<div class="tui-list">${tasks.map((t) => renderTaskCard(t, snapshot)).join('')}</div>`
 }
 
+function visibleGroup(id, groups = state.visibleGroups) {
+  return groups.find((ids) => ids.includes(id)) ?? []
+}
+
+// Serialize rapid clicks. After a successful move the next click uses the new manual order.
+const moveQueue = []
+async function moveTask(id, direction) {
+  if (!visibleGroup(id).length) return
+  // Each render replaces these arrays, so queued actions retain the view at click time.
+  moveQueue.push({ kind: 'move', id, direction, visibleGroups: state.visibleGroups })
+  if (moveQueue.length > 1) return
+  while (moveQueue.length) {
+    const step = moveQueue[0]
+    const visibleIds = visibleGroup(step.id, step.visibleGroups)
+    const index = visibleIds.indexOf(step.id)
+    if (index >= 0 && visibleIds[index + step.direction]) {
+      const result = await runAction(step)
+      if (!result) {
+        moveQueue.length = 0
+        return
+      }
+      // A hub.changed event may have replaced the rendered arrays during the request.
+      const nextIds = visibleGroup(step.id)
+      for (const queued of moveQueue.slice(1)) {
+        const previous = visibleGroup(step.id, queued.visibleGroups)
+        if (previous.length === nextIds.length && previous.every((id) => nextIds.includes(id))) {
+          queued.visibleGroups = queued.visibleGroups.map((ids) =>
+            ids === previous ? nextIds : ids
+          )
+        }
+      }
+    }
+    moveQueue.shift()
+  }
+}
+
 function renderAllView(snapshot) {
-  const { active, allActiveCount, done, groups } = groupTasks(
+  const groupMode = snapshot.settings?.taskGroup ?? 'schedule'
+  const sortMode = snapshot.settings?.taskSort ?? 'smart'
+  const { allActiveCount, done, groups } = groupTasks(
     snapshot.tasks,
-    state.groupMode,
-    state
+    groupMode,
+    { sortMode, bucketFilter: state.bucketFilter, p0p1Only: state.p0p1Only },
+    snapshot.sessions,
+    snapshot.now
   )
+  state.visibleGroups = groups.map((g) => g.items.map((t) => t.id))
   const filters = [
     ['all', tr('全部')],
-    ['today', tr('今日')],
     ['active', tr('进行中')],
+    ['today', tr('今日')],
     ['later', tr('稍后')]
   ]
-  const hasFilters = state.bucketFilter !== 'all' || state.priorityFilter !== 'all'
+  const tools = allActiveCount
+    ? `
+    <div class="tui-task-tools">
+      <div>${label(tr('分组'))}${segment(
+        'set-group',
+        tr('分组'),
+        [
+          ['schedule', tr('排期')],
+          ['priority', tr('优先级')]
+        ],
+        groupMode,
+        'mode'
+      )}</div>
+      <div>${label(tr('排序'))}${segment(
+        'set-sort',
+        tr('排序'),
+        [
+          ['smart', tr('智能')],
+          ['manual', tr('手动')]
+        ],
+        sortMode,
+        'mode'
+      )}</div>
+      ${button('toggle-high-priority', 'P0–P1', { small: true, pressed: state.p0p1Only })}
+    </div>`
+    : ''
   els.subbar.innerHTML = `
-    <div class="tui-filter-bar" role="group" aria-label="${tr('分桶与优先级筛选')}">
-      ${button('reorder', tr('智能重排'), { icon: 'sort', small: true })}
-      ${button('open-new', tr('新建计划'), { icon: 'plus', small: true, variant: 'primary' })}
+    <div class="tui-filter-bar" role="group" aria-label="${esc(tr('排期'))}">
       ${filters
         .map(([bucket, name]) =>
           button('set-bucket-filter', name, {
@@ -668,21 +841,8 @@ function renderAllView(snapshot) {
           })
         )
         .join('')}
-      ${button('toggle-high-priority', 'P0-P1', { small: true, pressed: state.priorityFilter === 'high' })}
-    </div>
-    <div class="ui-sec-bar">
-      ${sectionTitle(tr('计划任务'))}${tag(`${active.length}/${allActiveCount}`)}
-      ${segment(
-        'set-group',
-        tr('分组方式'),
-        [
-          ['bucket', tr('按排期')],
-          ['priority', tr('按级别')]
-        ],
-        state.groupMode,
-        'mode'
-      )}
-    </div>`
+      ${button('open-new', tr('新建任务').toUpperCase(), { icon: 'plus', small: true, variant: 'create' })}
+    </div>${tools}`
   return `
     ${
       groups.length
@@ -697,8 +857,16 @@ function renderAllView(snapshot) {
             .join('')
         : `
       <div class="tui-empty-box">
-        ${hasFilters ? tr('当前筛选条件下无匹配任务') : tr('暂无未完成任务')}
-        ${hasFilters ? button('reset-task-filters', tr('重置筛选')) : button('open-new', tr('新建计划'), { icon: 'plus' })}
+        ${
+          allActiveCount
+            ? esc(tr('当前筛选条件下无匹配任务')) +
+              button('reset-task-filters', tr('重置筛选'), { small: true, variant: 'subtle' })
+            : esc(
+                tr(
+                  '暂无任务。可点右上角「+ 新建任务」，或在「01 活跃会话」卡片右侧点「任务」转入。'
+                )
+              )
+        }
       </div>`
     }
     ${
@@ -714,7 +882,7 @@ function renderAllView(snapshot) {
     }`
 }
 
-function renderViewport() {
+function renderViewport(option) {
   const s = state.snapshot
   for (const [key, { baseline, eventId }] of state.receipts) {
     const c = s.sessions.find((c) => bindingKey(c) === key)
@@ -730,12 +898,12 @@ function renderViewport() {
   if (state.drawer) {
     const current = s.sessions.find((c) => bindingKey(c) === state.drawer.key)
     if (current && current.replySignature !== state.drawer.signature) {
-      void loadTranscript(state.drawer.key, { botName: current.botName, chatId: current.chatId })
+      void loadTranscript(state.drawer.key, decodeKey(state.drawer.key))
       return
     }
   }
   const scroll = els.viewport.querySelector('.ui-transcript')?.scrollTop
-  const focused = document.activeElement
+  const focused = option || document.activeElement
   const field = focused?.dataset?.reply ? 'reply' : 'answer'
   const key = focused?.dataset?.[field]
   const start = focused?.selectionStart,
@@ -750,9 +918,15 @@ function renderViewport() {
       : renderActive(s)
   const transcript = els.viewport.querySelector('.ui-transcript')
   if (transcript && scroll) transcript.scrollTop = scroll
-  if (key) {
+  if (focused?.dataset?.action === 'choose') {
+    const { key, i, j } = focused.dataset
+    const next = [...els.viewport.querySelectorAll('.ui-decision-opt')].find(
+      ({ dataset: d }) => d.key === key && d.i === i && d.j === j
+    )
+    next?.focus({ preventScroll: true })
+  } else if (key) {
     const next = [...els.viewport.querySelectorAll('[data-' + field + ']')].find(
-      (e) => e.dataset[field] === key
+      (e) => e.dataset[field] === key && e.dataset.i === focused.dataset.i
     )
     next?.focus({ preventScroll: true })
     next?.setSelectionRange(start, end)
@@ -776,10 +950,20 @@ function renderFooter() {
     ) +
     count('diamond', tr('拍板'), rows.filter((r) => r.hasDecision).length) +
     count('dot', tr('未读'), rows.filter((r) => r.fresh && r.task?.priority !== 'P3').length)
-  const plans = count('', 'P0', m.p0) + count('clock', tr('提醒'), m.reminders)
+  const filtered =
+    state.tab === 'all' && m.activeTaskCount && (state.p0p1Only || state.bucketFilter !== 'all')
+  const taskSummary = filtered
+    ? label(
+        tasksLabel() +
+          ' ' +
+          s.tasks.filter((t) => matchesTask(t, state)).length +
+          '/' +
+          m.activeTaskCount
+      )
+    : count('', 'P0', m.p0) + count('clock', tr('提醒'), m.reminders)
   els.footer.innerHTML = `<div class="tui-footer-group">${response || label(tr('无待响应'))}
     ${count('running', tr('运行'), rows.filter((r) => r.c.running).length)}</div>
-    <div class="tui-footer-group">${plans || label(tr('计划') + ' ' + m.activeTaskCount)}</div>
+    <div class="tui-footer-group">${taskSummary || label(tasksLabel() + ' ' + m.activeTaskCount)}</div>
     <time>${state.syncing ? glyph('refresh') : esc(formatSyncTime(s?.now))}</time>`
 }
 
@@ -802,6 +986,55 @@ function field(name, content, id = '', hint = '') {
     <div class="tui-field-label">${heading}${hint ? label(hint, 'tui-field-hint') : ''}</div>
     ${content}
   </div>`
+}
+
+function syncControls(s) {
+  if (!s.localRuntimeId) return ''
+  const en = english()
+  const hub = s.syncConfig?.mode === 'hub'
+  const toggle = (action, text, pressed, id = '') =>
+    button(action, text, { pressed, small: true, data: { id } })
+  const status = s.syncStatus?.startsWith('Ready')
+    ? (en ? 'Ready · ' : '就绪 · ') +
+      s.syncStatus.split(' · ')[1] +
+      (en ? (s.syncStatus.endsWith(' · 1') ? ' slot' : ' slots') : ' 个槽位')
+    : s.syncStatus === 'Pending'
+      ? en
+        ? 'Waiting for hub'
+        : '等待同步中心'
+      : s.syncStatus === '128 KB'
+        ? en
+          ? 'Sync paused · 128 KB limit'
+          : '同步暂停 · 128 KB 上限'
+        : s.syncStatus
+  return `<section class="tui-sync">
+    <strong>${en ? 'ENVIRONMENTS & SYNC' : '远程环境与跨机同步'}</strong>
+    <div><span>${en ? 'Local Sync Hub' : '本机同步中心'}</span>${toggle('hub-mode', hub ? (en ? 'ON' : '开') : en ? 'OFF' : '关', hub)}</div>
+    ${status ? `<small>${esc(status)}</small>` : ''}
+    ${
+      s.hosts
+        ?.map(
+          (h) => `<div>
+      <span class="ui-truncate" title="${esc(h.name)}">@${esc(h.name)}</span>
+      <small>${h.offline ? (en ? 'OFFLINE' : '离线') : h.enabled ? (en ? 'ON' : '开') : ''}</small>
+      ${toggle('sessions-mode', en ? 'Sessions' : '会话', h.enabled, h.id)}
+      ${toggle('client-mode', en ? 'Mirror' : '镜像同步', s.syncConfig?.targetEnvId === h.id, h.id)}
+    </div>`
+        )
+        .join('') || (en ? 'No paired environments' : '暂无配对环境')
+    }
+    </section>`
+}
+
+function hostFilter(s, m) {
+  const enabled = s.hosts?.filter((h) => h.enabled)
+  if (!enabled?.length) return ''
+  const options = [
+    ['', english() ? 'All' : '全部'],
+    [s.localRuntimeId, english() ? 'Local' : '本机'],
+    ...enabled.map((h) => [h.runtimeId, '@' + h.name])
+  ]
+  return `<div class="tui-host-filter">${options.map(([id, name]) => button('filter-host', name, { small: true, pressed: (m.host || '') === id, data: { id }, title: name })).join('')}</div>`
 }
 
 function renderRules(m, s) {
@@ -857,6 +1090,7 @@ function renderRules(m, s) {
           'language'
         )
       )}
+      ${syncControls(s)}
       ${field(tr('UI 预设'), segment('set-preset', tr('UI 预设'), presets, state.preset, 'preset'), '', tr('即时切换'))}
     </div>
     <div class="tui-modal-foot">
@@ -878,8 +1112,9 @@ function renderModal() {
     els.modal.innerHTML = `<div class="tui-modal" role="dialog" aria-modal="true">
       ${modalHeader(tr('加入会话'), 'plus')}
       ${m.error ? esc(m.error) : ''}
-      ${input('query', 'query', '', tr('搜索 Bot、标题或摘要…'))}
-      <div class="tui-modal-body" id="results">${pickerRows('')}</div></div>`
+      ${hostFilter(s, m)}
+      ${input('query', 'query', m.query || '', tr('搜索 Bot、标题或摘要…'))}
+      <div class="tui-modal-body" id="results">${pickerRows(m.query || '')}</div></div>`
     return
   }
   if (m.kind === 'rules') {
@@ -897,13 +1132,13 @@ function renderModal() {
       .map((c) => {
         const key = bindingKey(c)
         const selected = d.binding && bindingKey(d.binding) === key
-        return `<option value="${esc(key)}" ${selected ? 'selected' : ''}>[${esc(c.botName)}] ${esc(c.title)}</option>`
+        return `<option value="${esc(key)}" ${selected ? 'selected' : ''}>[${esc(envLabel(c) + c.botName)}] ${esc(c.title)}</option>`
       })
       .join('')}
   </select>`
   els.modal.innerHTML = `
     <form class="tui-modal" id="task-modal-form" role="dialog" aria-modal="true" aria-label="${task ? tr('编辑任务') : tr('新建任务')}">
-      ${modalHeader(task ? tr('编辑任务') : tr('新建计划'), task ? 'edit' : 'plus')}
+      ${modalHeader(task ? tr('编辑任务') : tr('新建任务'), task ? 'edit' : 'plus')}
       <div class="tui-modal-body">
         ${m.error ? `<div class="tui-banner">${glyph('alert')}${esc(m.error)}</div>` : ''}
         ${field(
@@ -956,6 +1191,28 @@ function handleAction(el) {
   const action = el.dataset.action
   const s = state.snapshot
   switch (action) {
+    case 'filter-host':
+      state.modal.query = els.modal.querySelector('#query')?.value || ''
+      state.modal.host = el.dataset.id
+      return renderModal()
+    case 'sessions-mode': {
+      const id = el.dataset.id
+      return runAction({
+        kind: 'environment',
+        id,
+        enabled: !s.hosts.find((h) => h.id === id)?.enabled
+      }).then(renderModal)
+    }
+    case 'hub-mode':
+    case 'client-mode': {
+      const hub = action === 'hub-mode'
+      const off = hub ? s.syncConfig.mode === 'hub' : s.syncConfig.targetEnvId === el.dataset.id
+      return runAction({
+        kind: 'mirror',
+        mode: off ? 'off' : hub ? 'hub' : 'client',
+        targetEnvId: off || hub ? null : el.dataset.id
+      }).then(renderModal)
+    }
     case 'set-preset':
       if (!PRESETS.includes(el.dataset.preset)) return
       state.preset = el.dataset.preset
@@ -977,6 +1234,7 @@ function handleAction(el) {
       state.tab = el.dataset.tab
       state.expandedOpsId = ''
       renderTabs()
+      renderFooter()
       renderViewport()
       return
     case 'language':
@@ -995,7 +1253,7 @@ function handleAction(el) {
     case 'read-session':
       return runAction({
         kind: action,
-        binding: { botName: el.dataset.bot, chatId: el.dataset.chat }
+        binding: fromButton(el)
       })
     case 'to-watch':
       state.expandedOpsId = ''
@@ -1004,16 +1262,13 @@ function handleAction(el) {
     case 'toggle-pin':
       return runAction({
         kind: action,
-        binding: { botName: el.dataset.bot, chatId: el.dataset.chat }
+        binding: fromButton(el)
       })
     case 'watch':
     case 'plan':
     case 'dismiss':
       state.filter = 'all'
-      return runAction(
-        { kind: action, binding: { botName: el.dataset.bot, chatId: el.dataset.chat } },
-        { closeModal: true }
-      )
+      return runAction({ kind: action, binding: fromButton(el) }, { closeModal: true })
     case 'full-message':
       return toggleMessage(el.dataset.key)
     case 'toggle-reply':
@@ -1028,20 +1283,22 @@ function handleAction(el) {
       return renderViewport()
     case 'choose': {
       const { key, i, j, multi } = el.dataset
-      const choices = state.answers.get(key).choices
+      const { choices, other } = state.answers.get(key)
+      if (multi !== 'true') other[i].selected = false
       const old = choices[i]
       choices[i] = old.includes(+j)
         ? old.filter((x) => x !== +j)
         : multi === 'true'
           ? [...old, +j]
           : [+j]
-      return renderViewport()
+      renderViewport(el)
+      return
     }
     case 'submit-answer': {
       const { key } = el.dataset
       if (state.sending.has(key) || s.sent?.includes(key)) return
       const [session, eventId] = JSON.parse(key)
-      const [botName, chatId] = JSON.parse(session)
+      const binding = decodeKey(session)
       const draft = state.answers.get(key)
       if (!canSubmitAnswer(draft)) return
       const { choices, note } = draft
@@ -1049,9 +1306,10 @@ function handleAction(el) {
       renderViewport()
       return runAction({
         kind: 'decide',
-        binding: { botName, chatId },
+        binding,
         eventId,
-        choices,
+        choices: choices.map((indexes) => [...indexes]),
+        other: draft.other.map((o) => (o.selected ? o.text.trim() : '')),
         note
       }).finally(() => {
         state.sending.delete(key)
@@ -1060,24 +1318,24 @@ function handleAction(el) {
     }
     case 'set-bucket-filter':
       state.bucketFilter = el.dataset.bucket
+      renderFooter()
       renderViewport()
       return
     case 'toggle-high-priority':
-      state.priorityFilter = state.priorityFilter === 'high' ? 'all' : 'high'
+      state.p0p1Only = !state.p0p1Only
+      renderFooter()
       renderViewport()
       return
     case 'reset-task-filters':
       state.bucketFilter = 'all'
-      state.priorityFilter = 'all'
+      state.p0p1Only = false
+      renderFooter()
       renderViewport()
       return
-    case 'reorder':
-      return runAction({ kind: 'reorder' })
+    case 'set-sort':
+      return runAction({ kind: 'task-sort', mode: el.dataset.mode })
     case 'set-group':
-      state.groupMode = el.dataset.mode
-      writePref(STORAGE_GROUP_KEY, state.groupMode)
-      renderViewport()
-      return
+      return runAction({ kind: 'task-group', mode: el.dataset.mode })
     case 'toggle-done-list':
       state.showDone = !state.showDone
       renderViewport()
@@ -1105,7 +1363,7 @@ function handleAction(el) {
     case 'clear-target':
       return runAction({ kind: 'edit', id: el.dataset.id, edit: { targetAt: null } })
     case 'move-task':
-      return runAction({ kind: 'move', id: el.dataset.id, direction: Number(el.dataset.dir) })
+      return moveTask(el.dataset.id, Number(el.dataset.dir))
     case 'mark-read':
       return runAction({ kind: 'read', id: el.dataset.id })
     case 'open-task':
@@ -1123,7 +1381,7 @@ function handleAction(el) {
     case 'open-session':
       return runAction({
         kind: 'open-session',
-        binding: { botName: el.dataset.bot, chatId: el.dataset.chat }
+        binding: fromButton(el)
       })
     case 'close-modal':
       return closeModal()
@@ -1216,6 +1474,17 @@ document.addEventListener('click', (event) => {
   }
   const btn = event.target.closest('[data-action]')
   if (!btn) return
+  if (btn.dataset.action === 'other') {
+    const input = btn.querySelector('input')
+    const toggle = btn.querySelector('button')
+    const uncheck =
+      btn.dataset.multi === 'true' &&
+      toggle.contains(event.target) &&
+      toggle.getAttribute('aria-pressed') === 'true'
+    selectOther(input, !uncheck)
+    if (!uncheck && event.target !== input) input.focus()
+    return
+  }
   void handleAction(btn)
 })
 
@@ -1227,26 +1496,34 @@ els.viewport.addEventListener('compositionend', () => {
   setTimeout(renderViewport, 0)
 })
 els.viewport.addEventListener('keydown', (e) => {
-  const key = e.target.dataset.reply
-  if (
-    !key ||
-    e.key !== 'Enter' ||
-    e.shiftKey ||
-    e.isComposing ||
-    state.composing ||
-    e.keyCode === 229
-  )
-    return
+  if (e.key !== 'Enter' || e.isComposing || state.composing || e.keyCode === 229) return
+  const { reply, answer, action, key } = e.target.dataset
+  const option = action === 'choose'
+  if (!reply && !answer && !option) return
+  // Even a repeated or modified Enter must not synthesize a second option click.
+  if (option) e.preventDefault()
+  if (e.shiftKey || e.altKey || (e.ctrlKey && e.metaKey)) return
   e.preventDefault()
-  if (!e.repeat) void sendReply(key)
+  if (e.repeat) return
+  if (reply) return void sendReply(reply)
+  e.stopPropagation()
+  const submit = e.target
+    .closest('.ui-decision-body')
+    .querySelector('[data-action="submit-answer"]')
+  if (submit && !submit.disabled && submit.dataset.key === (answer || key))
+    void handleAction(submit)
 })
 els.viewport.addEventListener('input', ({ target }) => {
   if (target.dataset.reply) state.drafts.set(target.dataset.reply, target.value)
   if (target.dataset.answer) {
     const draft = state.answers.get(target.dataset.answer)
-    draft.note = target.value
-    const submit = target.closest('.tui-answer').querySelector('[data-action="submit-answer"]')
-    if (submit) submit.disabled = !canSubmitAnswer(draft)
+    const { i } = target.dataset
+    if (i === undefined) draft.note = target.value
+    else {
+      draft.other[i].text = target.value
+      if (target.value.trim()) selectOther(target, true)
+    }
+    updateSubmit(target, draft)
   }
 })
 
@@ -1275,7 +1552,7 @@ els.modal.addEventListener('change', (event) => {
   if (target.name === 'binding') {
     const val = target.value
     const found = state.snapshot.sessions.find((c) => bindingKey(c) === val)
-    state.modal.draft.binding = found ? { botName: found.botName, chatId: found.chatId } : null
+    state.modal.draft.binding = found ? decodeKey(bindingKey(found)) : null
   }
 })
 
@@ -1327,6 +1604,10 @@ function bootstrap() {
     state.snapshot = snapshot
     state.loading = false
     renderAll({ preserveModal: Boolean(state.modal) })
+    if (state.modal?.kind === 'rules') {
+      const section = els.modal.querySelector?.('.tui-sync')
+      if (section) section.outerHTML = syncControls(snapshot)
+    }
   })
 
   renderAll()

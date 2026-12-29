@@ -5,12 +5,15 @@ export function answer(item: Question, action: Extract<Action, { kind: 'decide' 
   const note = action.note.trim()
   const lines = item.decisions.flatMap((d, i) => {
     const indexes = [...new Set(action.choices[i] ?? [])]
-    if (!indexes.length) return []
+    const other = action.other?.[i]?.trim()
+    if (other && !d.multi) return [d.question + ' → ' + other]
+    if (!indexes.length && !other) return []
     if (!d.multi && indexes.length > 1) throw Error('Invalid selection')
     const labels = indexes.map((index) => {
       if (!Number.isInteger(index) || !d.replies[index]) throw Error('Invalid selection')
       return d.replies[index].label
     })
+    if (other) labels.push(other)
     return [d.question + ' → ' + labels.join(language === 'en' ? ', ' : '、')]
   })
   if (!lines.length && !note) throw Error('Empty answer')

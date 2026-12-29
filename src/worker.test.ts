@@ -2,7 +2,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { apply, evaluate, syncReads } from './model'
 import { bindingKey, initialState, priorities, unread, type Session } from './protocol'
-import { cli, openChat, parseResult, syncSessions } from './cli'
+import { cli, openChat, parseQuestion, parseResult, syncSessions } from './cli'
 
 const binding = { botName: 'Bot $(touch x)', chatId: 'chat;echo' }
 const c: Session = {
@@ -23,7 +23,7 @@ test('手动任务持久化、排序、换桶、绑定及完成与删除', async
   const b = await w.request('hub.act', { kind: 'create', edit: { title: '乙', priority: 'P0' } })
   const r = await w.request('hub.act', { kind: 'reorder' })
   assert.equal(r.tasks[1].order, 1)
-  const moved = await w.request('hub.act', { kind: 'move', id, direction: -1 })
+  const moved = await w.request('hub.act', { kind: 'move', id, direction: -1, visibleIds: [b.tasks[1].id, id] })
   assert.equal(moved.tasks[0].order, 1)
   const changed = await w.request('hub.act', {
     kind: 'edit',
@@ -41,7 +41,7 @@ test('手动任务持久化、排序、换桶、绑定及完成与删除', async
   assert.equal(restored.tasks[0].binding, undefined)
   const deleted = await w.request('hub.act', { kind: 'delete', id })
   assert.equal(deleted.tasks[0].id, b.tasks[1].id)
-  assert.deepEqual(host.data().storage.hub, { ...initialState(), tasks: deleted.tasks })
+  assert.deepEqual(host.data().storage.hub, { ...initialState(), settings: { ...initialState().settings, taskSort: 'manual' }, tasks: deleted.tasks })
   assert.deepEqual(w.refusals, [])
   await w.deactivate()
 })
@@ -91,7 +91,7 @@ test('单 Bot 降级，剔除主页并匹配问题与运行态', async () => {
         ]
       }
     if (args[1] === 'list') return { bots: [{ name: '甲' }, { name: '乙' }] }
-    if (args.includes('乙')) throw Error('超时')
+    if (args.includes('--bot=乙')) throw Error('超时')
     if (args[1] === 'chats')
       return {
         chats: [
@@ -127,9 +127,8 @@ test('跳转以独立参数执行，按开关跟随', async () => {
       'bot',
       'chats',
       'open',
-      binding.chatId,
-      '--bot',
-      binding.botName,
+      '--chat=' + binding.chatId,
+      '--bot='+binding.botName,
       '--focus',
       '--json'
     ])
@@ -307,9 +306,8 @@ test('open-session 支持未关注与已关注会话跳转，并对已绑定任�
       'bot',
       'chats',
       'open',
-      binding.chatId,
-      '--bot',
-      binding.botName,
+      '--chat=' + binding.chatId,
+      '--bot='+binding.botName,
       '--focus',
       '--json'
     ])
@@ -322,9 +320,8 @@ test('open-session 支持未关注与已关注会话跳转，并对已绑定任�
       'bot',
       'chats',
       'open',
-      unpinned.chatId,
-      '--bot',
-      unpinned.botName,
+      '--chat=' + unpinned.chatId,
+      '--bot='+unpinned.botName,
       '--focus',
       '--json'
     ])
@@ -392,11 +389,11 @@ test('盯盘、忽略签名和计划升级互相独立', () => {
   assert.equal(state.tasks.length, 0)
   for (const change of [
     { replySignature: 'new' },
-    { running: true },
     { needs: { key: 'q', text: '?' } }
   ]) {
     apply(state, { kind: 'dismiss', binding }, [chat], 3)
     Object.assign(chat, change)
+    chat.lastActivityAt++
     evaluate(state, [chat], 4)
     assert.equal(Object.keys(state.dismissedAutoSignatures!).length, 0)
   }
@@ -429,7 +426,7 @@ test('模拟 execFile 解析选项、单选多选、纯文本和并发锁定，�
           : args[1] === 'chats'
             ? { chats: [{ id: binding.chatId }] }
             : {
-                items: [decisions, decisions.slice(0, 1), [], decisions, decisions].map((ds, i) => ({
+                items: [decisions, decisions.slice(0, 1), [], decisions, decisions, decisions].map((ds, i) => ({
                   status: 'needs_you',
                   number: i,
                   title: 'Item',
@@ -453,6 +450,10 @@ test('模拟 execFile 解析选项、单选多选、纯文本和并发锁定，�
     await submit('e2', [], '$(echo hi)')
     await submit('e3', [[], [1]])
     await submit('e4', [[1], [0, 1]])
+    await w.request('hub.act', {
+      kind: 'decide', binding, eventId: 'e5', choices: [[0], [1]],
+      other: ['  自定义  ', ' extra '], note: ''
+    })
     assert.deepEqual(
       sends,
       [
@@ -460,10 +461,11 @@ test('模拟 execFile 解析选项、单选多选、纯文本和并发锁定，�
         '[Task Hub decision item#1] Q1 → B',
         '[Task Hub decision item#2] $(echo hi)',
         '[Task Hub decision item#3]\n- Q2 → B',
-        '[Task Hub decision item#4]\n- Q1 → B\n- Q2 → A, B'
-      ].map((text) => ['agent', 'send', '--id', 'orca_session_id:' + binding.chatId, '--text', text, '--json'])
+        '[Task Hub decision item#4]\n- Q1 → B\n- Q2 → A, B',
+        '[Task Hub decision item#5]\n- Q1 → 自定义\n- Q2 → B, extra'
+      ].map((text) => ['agent', 'send', '--id', 'orca_session_id:' + binding.chatId, '--text='+text, '--json'])
     )
-    assert.equal((await w.request('hub.get')).sent?.length, 5)
+    assert.equal((await w.request('hub.get')).sent?.length, 6)
   } finally {
     await w.deactivate()
   }
@@ -716,7 +718,7 @@ test('真实参数模拟全文与快捷回复，保留代码、排除静默消�
     assert.equal(s.reads?.[JSON.stringify([c.botName, c.chatId])], c.replySignature)
     assert.deepEqual(calls, [
       ['agent', 'read', id, '--limit', '16', '--json'],
-      ['agent', 'send', '--id', id, '--text', '- ok $(echo hi)', '--json'],
+      ['agent', 'send', '--id', id, '--text=- ok $(echo hi)', '--json'],
       ['worktree', 'set', '--worktree', 'home', '--read', '--json']
     ])
     assert.deepEqual(w.refusals, [])
@@ -920,7 +922,7 @@ test('派工按最新 ID 去重，优先来源会话并拒绝同名误配，等�
     if (args[0] === 'worktree') return { worktrees: [] }
     if (args[1] === 'chats') return { chats }
     if (args[1] === 'item') return { items }
-    assert.deepEqual(args, ['bot', 'work', 'list', '--bot', 'Bot', '--json'])
+    assert.deepEqual(args, ['bot', 'work', 'list', '--bot=Bot', '--json'])
     calls++
     if (offline) throw Error('offline')
     return { items: work }
@@ -972,4 +974,120 @@ test('Fresh installations use English and saved Chinese survives startup', async
   const worker = await mountWorker(main, { host })
   assert.equal((await worker.request('hub.get')).settings?.language, 'zh')
   await worker.deactivate()
+})
+
+test('选项只拆纯文本中第一个带空格的竖线，结构化标签保持原样', () => {
+  const label = 'Group(Schedule|Priority) 与 Sort(Smart|Manual)'
+  const replies = [label + ' | detail | extra', 'a|b', { label: 'a | b', detail: 'c', recommended: true }]
+  const q = parseQuestion({ question: { decisions: [{ replies }] } })
+  assert.deepEqual(q.decisions[0].replies, [
+    { label, detail: 'detail | extra', recommended: false },
+    { label: 'a|b', detail: '', recommended: false },
+    { label: 'a | b', detail: 'c', recommended: true }
+  ])
+})
+
+test('优先级分组移动跨桶可见邻居，保留被过滤任务的位置', () => {
+  const state = initialState()
+  for (const title of ['a', 'b', 'c']) apply(state, { kind: 'create', edit: { title } }, [], 10)
+  const [a, b, c] = state.tasks
+  b.bucket = 'later'
+  c.reminderAt = 5
+  apply(state, { kind: 'task-group', mode: 'priority' }, [], 10)
+  apply(state, { kind: 'move', id: c.id, direction: 1,
+    visibleIds: [c.id, a.id]
+  }, [], 10)
+  assert.deepEqual([a.order, b.order, c.order], [1, 2, 3])
+})
+
+test('移动拒绝边界、过滤后单项和过期分组，保持快照与手动顺序', async () => {
+  const hub = initialState()
+  for (const title of ['a', 'b', 'c', 'd'])
+    apply(hub, { kind: 'create', edit: { title } }, [], 10)
+  const [a, b, other, done] = hub.tasks
+  a.order = 42
+  b.order = 17
+  other.bucket = 'later'
+  done.done = true
+  const host = mockHost({ storage: { hub, checkSessions: [] } })
+  const w = await mountWorker(main, { host })
+  const before = await w.request('hub.get')
+  const original = JSON.stringify(host.data().storage.hub)
+  for (const [id, direction, visibleIds] of [
+    [a.id, -1, [a.id, b.id]], [b.id, 1, [a.id, b.id]],
+    [other.id, 1, [other.id]], [a.id, -1, [a.id]], [a.id, 1, [a.id]],
+    [a.id, 1, [a.id, done.id]], [a.id, 1, [a.id, other.id]],
+    [a.id, 1, [a.id, b.id, 'gone']], [a.id, 1, [a.id, a.id]]
+  ] as [string, -1 | 1, string[]][]) {
+    const after = await w.request('hub.act', { kind: 'move', id, direction, visibleIds })
+    assert.deepEqual(after, before)
+    assert.equal(JSON.stringify(host.data().storage.hub), original)
+  }
+  await w.deactivate()
+})
+
+test('按点击时的序列交换，忽略后台活动变化，隐藏任务保留 order', () => {
+  const hub = initialState()
+  const chats = ['a', 'b', 'c', 'hidden'].map((chatId, i) => ({ ...c, chatId, lastActivityAt: i }))
+  for (const chat of chats)
+    apply(hub, { kind: 'create', edit: { title: chat.chatId, binding: chat } }, chats, 10)
+  const [a, b, cTask, hidden] = hub.tasks
+  hidden.priority = 'P3'
+  const visibleIds = [a.id, b.id, cTask.id]
+  chats[2].permissionBlocked = true
+  apply(hub, { kind: 'move', id: a.id, direction: 1, visibleIds }, chats, 12)
+  assert.deepEqual(hub.tasks.map(t => t.order), [2, 1, 3, 4])
+  assert.equal(hub.settings?.taskSort, 'manual')
+  apply(hub, { kind: 'move', id: a.id, direction: 1, visibleIds: [b.id, a.id, cTask.id] }, chats, 13)
+  assert.deepEqual(hub.tasks.map(t => t.order), [3, 1, 2, 4])
+})
+
+test('旧存档补齐排期和智能默认值，语言变更与 worker 重启保留视图偏好', async () => {
+  const host = mockHost({ storage: { checkSessions: [], hub: { ...initialState(), settings: { language: 'zh' } } } })
+  const w = await mountWorker(main, { host })
+  assert.deepEqual((await w.request('hub.get')).settings, { language: 'zh', taskGroup: 'schedule', taskSort: 'smart' })
+  await w.request('hub.act', { kind: 'task-group', mode: 'priority' })
+  await w.request('hub.act', { kind: 'task-sort', mode: 'manual' })
+  await w.request('hub.act', { kind: 'language', language: 'en' })
+  await w.deactivate()
+  const restored = await mountWorker(main, { host: mockHost({ storage: JSON.parse(JSON.stringify(host.data().storage)) }) })
+  assert.deepEqual((await restored.request('hub.get')).settings, { language: 'en', taskGroup: 'priority', taskSort: 'manual' })
+  await restored.deactivate()
+})
+
+test('旧存档跨排期重号时，只为可见优先级组分配新顺序', () => {
+  const hub = initialState()
+  for (const title of ['a', 'b', 'c'])
+    apply(hub, { kind: 'create', edit: { title } }, [], 10)
+  const [a, b, hidden] = hub.tasks
+  b.bucket = 'later'
+  b.order = a.order
+  hidden.priority = 'P2'
+  apply(hub, { kind: 'task-group', mode: 'priority' }, [], 10)
+  apply(hub, { kind: 'move', id: a.id, direction: 1, visibleIds: [a.id, b.id] }, [], 10)
+  assert.ok(b.order < a.order)
+  assert.equal(hidden.order, 3)
+  assert.equal(hub.settings?.taskGroup, 'priority')
+  assert.equal(hub.settings?.taskSort, 'manual')
+})
+
+test('优先级分组先校验所有可见组，再一次性固化点击时的顺序', () => {
+  const hub = initialState()
+  for (const title of ['a', 'b', 'c', 'd', 'hidden'])
+    apply(hub, { kind: 'create', edit: { title } }, [], 10)
+  const [a, b, c, d, hidden] = hub.tasks
+  c.priority = d.priority = hidden.priority = 'P2'
+  hidden.bucket = 'later'
+  apply(hub, { kind: 'task-group', mode: 'priority' }, [], 10)
+  const before = JSON.stringify(hub)
+  const move = (other: string[]) => apply(hub, {
+    kind: 'move', id: a.id, direction: 1, visibleGroups: [[a.id, b.id], other]
+  }, [], 11)
+  for (const invalid of [[d.id, 'gone'], [d.id, d.id], [c.id, a.id], []]) {
+    assert.equal(move(invalid), false)
+    assert.equal(JSON.stringify(hub), before)
+  }
+  move([d.id, c.id])
+  assert.deepEqual(hub.tasks.map(t => t.order), [2, 1, 4, 3, 5])
+  assert.equal(hub.settings?.taskSort, 'manual')
 })
