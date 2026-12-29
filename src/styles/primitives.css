@@ -236,3 +236,35 @@ button:active { opacity: .72; }
 }
 .ui-input input::placeholder, .ui-input .ui-glyph { color: var(--ink-muted); }
 .ui-input input::-webkit-search-cancel-button { display: none; }
+
+.ui-autogrow {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ui-autogrow textarea, .ui-autogrow::after {
+  grid-area: 1 / 1 / 2 / 2;
+  min-width: 0;
+  min-height: var(--h-ctrl-md);
+  max-height: var(--answer-limit);
+  padding: var(--reply-gap) var(--sp-1);
+  border: var(--frame);
+  font: var(--fs-sm)/var(--answer-line) var(--type-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ui-autogrow::after {
+  /* Count a trailing newline without adding width to a full line. */
+  content: attr(data-replicated-value) "\200b";
+  visibility: hidden;
+  overflow: hidden;
+}
+.ui-autogrow textarea {
+  width: 100%;
+  resize: none;
+  overflow-y: auto;
+  background: var(--surface-card);
+  color: var(--ink-primary);
+}
+.ui-autogrow textarea:not(:placeholder-shown) { field-sizing: content; }

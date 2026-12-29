@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "task-hub",
   "name": "Task Hub",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Co-manage cross-bot sessions in one TUI sidebar: switch workspaces seamlessly, answer decisions and reply inline.",
   "engines": {
     "orca": ">=1.4.248"

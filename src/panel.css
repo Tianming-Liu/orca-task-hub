@@ -108,15 +108,15 @@
 :is(.tui-subbar, .tui-viewport, .tui-modal-body, .ui-transcript) {
   scrollbar-gutter: stable;
 }
-:is(.tui-subbar, .tui-viewport, .tui-modal-body, .ui-transcript)::-webkit-scrollbar {
+:is(.tui-subbar, .tui-viewport, .tui-modal-body, .ui-transcript, .ui-autogrow textarea)::-webkit-scrollbar {
   width: var(--w-scrollbar);
   height: var(--w-scrollbar);
   background: transparent;
 }
-:is(.tui-subbar, .tui-viewport, .tui-modal-body, .ui-transcript)::-webkit-scrollbar-thumb {
+:is(.tui-subbar, .tui-viewport, .tui-modal-body, .ui-transcript, .ui-autogrow textarea)::-webkit-scrollbar-thumb {
   background: var(--line-subtle);
 }
-:is(.tui-subbar, .tui-viewport, .tui-modal-body, .ui-transcript)::-webkit-scrollbar-thumb:hover {
+:is(.tui-subbar, .tui-viewport, .tui-modal-body, .ui-transcript, .ui-autogrow textarea)::-webkit-scrollbar-thumb:hover {
   background: var(--ink-muted);
 }
 .tui-subbar {
@@ -317,7 +317,8 @@ button.tui-title:hover { color: var(--ink-primary); text-decoration: underline; 
   transform: translateY(var(--bw-hairline));
 }
 .ui-decision-body, .tui-session-row { overflow-wrap: anywhere; }
-.tui-answer .ui-input { flex: 1 1 auto; min-width: 0; }
+.tui-answer { align-items: flex-end; }
+.tui-answer > .ui-glyph { height: var(--h-ctrl-md); }
 .is-session .tui-controls, .tui-answer .ui-btn {
   width: var(--w-action-col);
   flex: 0 0 var(--w-action-col);
@@ -491,16 +492,6 @@ button.tui-title:hover { color: var(--ink-primary); text-decoration: underline; 
   font: var(--fs-sm)/1.45 ui-monospace, monospace;
 }
 .ui-transcript + .tui-answer { margin-top: var(--sp-1h); }
-.ui-reply-drawer textarea {
-  min-width: 0;
-  flex: 1;
-  resize: vertical;
-  font: var(--fs-addon)/1.45 ui-monospace, monospace;
-  padding: var(--sp-1);
-  background: var(--surface-card);
-  color: var(--ink-primary);
-  border: var(--frame);
-}
 .ui-auth-addon {
   width: 100%;
   display: flex;

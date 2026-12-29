@@ -1,6 +1,8 @@
 :root {
   --w-scrollbar: 6px;
   --reply-gap: 3px;
+  --answer-line: 18px;
+  --answer-limit: 124px;
   --preview-height: 31px;
   --preview-line: 15.5px;
   --trigger-line: 15px;

@@ -924,6 +924,65 @@ test('未读按钮双向切换消息字重、页脚及运行与闲置状态', as
   }
 })
 
+test('Reply and Note restore multiline drafts and selections on hub.changed and reset after Enter', async () => {
+  for (const field of ['reply', 'answer']) {
+    const { snapshot, click, fire, calls, listeners, html, document } = await panel()
+    const c = snapshot.sessions[0] = {
+      ...snapshot.sessions[0],
+      needs: {
+        key: 'q', text: '?',
+        items: [{ eventId: 'event', number: '1', title: '?', text: '?', gist: '', decisions: [] }]
+      }
+    }
+    const session = JSON.stringify([c.botName, c.chatId])
+    const key = field === 'reply' ? session : JSON.stringify([session, 'event'])
+    await click(field === 'reply' ? 'toggle-reply' : 'tray', { key: session })
+    const value = '\nfirst\nsecond\n'
+    const submit = { dataset: { action: 'submit-answer', key }, disabled: false }
+    const target = {
+      dataset: { [field]: key }, value,
+      matches: () => true,
+      parentElement: { dataset: { replicatedValue: '' } },
+      closest: () => ({ querySelector: () => submit }),
+      selectionStart: 2, selectionEnd: 6, selectionDirection: 'backward', scrollTop: 12
+    }
+    await fire('viewportinput', target)
+    assert.equal(target.parentElement.dataset.replicatedValue, value)
+    let focused = false
+    let selection: unknown[] = []
+    const restored = {
+      dataset: target.dataset, scrollTop: 0,
+      focus() { focused = true },
+      setSelectionRange(...args: unknown[]) { selection = args }
+    }
+    Object.assign(document, { activeElement: target })
+    Object.assign(document.getElementById('viewport')!, {
+      querySelectorAll: (selector: string) => selector === '[data-' + field + ']' ? [restored] : []
+    })
+    listeners.get('hub.changed')!(snapshot)
+    assert.ok(focused)
+    assert.deepEqual(selection, [2, 6, 'backward'])
+    assert.equal(restored.scrollTop, 12)
+    assert.ok(html().includes('data-replicated-value="' + value + '"'))
+    assert.ok(html().includes('<textarea rows="1" data-' + field))
+    assert.ok(html().includes('>\n' + value + '</textarea>'))
+    let prevented = false
+    const enter = (shiftKey: boolean) => listeners.get('viewportkeydown')!({
+      target, key: 'Enter', shiftKey, preventDefault() { prevented = true }, stopPropagation() {}
+    })
+    enter(true)
+    assert.ok(!prevented && !calls.length)
+    enter(false)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.ok(prevented)
+    assert.equal(calls.length, 1)
+    const action = calls[0]
+    assert.equal(action.kind === 'reply-session' ? action.text : action.kind === 'decide' && action.note, value)
+    assert.ok(html().includes('data-replicated-value=""'))
+    assert.match(html(), /<textarea [^>]*><\/textarea>/)
+  }
+})
+
 test('固定两行预览、全文抽屉、中文选词保护和回复防重', async () => {
   const { snapshot, click, fire, calls, listeners, html, reads, replyFocus } = await panel()
   const c = snapshot.sessions[0]
@@ -1137,7 +1196,7 @@ test('Decision restores the clicked option and submits once from option or note 
     const target = {
       dataset: option ? { action: 'choose', key } : { answer: key },
       closest: () => ({ querySelector: () => submit }),
-      value: 'Note'
+      value: 'Note\n第二行\n'
     }
     if (!option) await fire('viewportinput', target)
     let prevented = false,
@@ -1170,7 +1229,7 @@ test('Decision restores the clicked option and submits once from option or note 
     assert.equal(calls.filter((a) => a.kind === 'decide').length, 1)
     const sent = calls.at(-1)
     assert.ok(
-      sent?.kind === 'decide' && sent.choices[0][0] === 1 && sent.note === (option ? '' : 'Note')
+      sent?.kind === 'decide' && sent.choices[0][0] === 1 && sent.note === (option ? '' : 'Note\n第二行\n')
     )
   }
 })

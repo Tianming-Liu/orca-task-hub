@@ -1,3 +1,4 @@
+import { draftText } from './envelope.js'
 import { decodeKey } from './keys.js'
 import { translatePanel } from './panel-i18n.js'
 const english = () => state.snapshot?.settings?.language !== 'zh'
@@ -132,7 +133,8 @@ async function runAction(action, { closeModal = false, isRefresh = false } = {})
     const next = await window.orca.plugin.request('hub.act', action)
     if (before) {
       const key = bindingKey(before)
-      if (!action.eventId) state.drafts.delete(key)
+      if (action.kind === 'decide') state.answers.delete(JSON.stringify([key, action.eventId]))
+      else state.drafts.delete(key)
       const receipt = { baseline, eventId: action.eventId }
       state.receipts.set(key, receipt)
       setTimeout(() => {
@@ -518,6 +520,15 @@ async function loadTranscript(key, binding) {
   if (state.drawer === drawer) renderViewport()
 }
 
+function autogrow(field, key, value, placeholder, busy) {
+  // HTML discards the first newline immediately after a textarea start tag.
+  const content = value.startsWith('\n') ? '\n' + value : value
+  return `<div class="ui-autogrow" data-replicated-value="${esc(value)}">
+    <textarea rows="1" data-${field}="${esc(key)}"
+      ${field === 'answer' ? 'class="ui-decision-note"' : ''} ${busy ? 'disabled' : ''} placeholder="${esc(placeholder)}">${esc(content)}</textarea>
+  </div>`
+}
+
 function replyDrawer(c, key, expanded, replying) {
   const text = state.drawer?.text
   const busy = state.sending.has(key)
@@ -525,14 +536,14 @@ function replyDrawer(c, key, expanded, replying) {
     ${expanded ? `<div class="ui-transcript" tabindex="0">${esc(text === undefined ? tr('加载中…') : text || (english() ? 'Preview · ' : '摘要 · ') + (c.lastSaid || c.lastAsked || '—'))}</div>` : ''}
     ${
       replying
-        ? `<div class="tui-answer">${glyph('right')}<textarea rows="1" data-reply="${esc(key)}" ${busy ? 'disabled' : ''} placeholder="${english() ? 'Reply · Enter to send' : '输入回复 · Enter 发送'}">${esc(state.drafts.get(key) || '')}</textarea>
-    ${busy ? tag(tr('提交中…')) : button('reply-session', english() ? 'SEND' : '发送', { icon: 'enter', small: true, data: { key } })}</div>`
+        ? `<div class="tui-answer">${glyph('right')}${autogrow('reply', key, state.drafts.get(key) || '', english() ? 'Reply · Enter to send' : '输入回复 · Enter 发送', busy)}
+    ${busy ? tag(tr('提交中…')) : button('reply-session', english() ? 'SEND' : '发送', { icon: 'enter', data: { key } })}</div>`
         : ''
     }</div>`
 }
 
 async function sendReply(key) {
-  const text = state.drafts.get(key)?.trim()
+  const text = draftText(state.drafts.get(key) || '')
   if (!text || state.sending.has(key)) return
   const binding = decodeKey(key)
   state.sending.add(key)
@@ -654,8 +665,7 @@ function decisionAddon(c, pending) {
         ${gist ? `<small class="ui-decision-gist">${esc(gist)}</small>` : ''}
         ${questions || (item.text !== gist ? esc(item.text || item.title) : '')}
         <div class="tui-answer">
-          <div class="ui-input">${glyph('right')}<input class="ui-decision-note" data-answer="${esc(key)}"
-            value="${esc(draft.note)}" placeholder="${tr(questions ? '可选补充说明…' : '输入回复…')}"></div>
+          ${glyph('right')}${autogrow('answer', key, draft.note, tr(questions ? '可选补充说明…' : '输入回复…'), state.sending.has(key))}
           ${
             state.sending.has(key)
               ? tag(tr('提交中…'))
@@ -907,7 +917,8 @@ function renderViewport(option) {
   const field = focused?.dataset?.reply ? 'reply' : 'answer'
   const key = focused?.dataset?.[field]
   const start = focused?.selectionStart,
-    end = focused?.selectionEnd
+    end = focused?.selectionEnd,
+    scrollTop = focused?.scrollTop
   if (!s) els.subbar.innerHTML = ''
   els.viewport.innerHTML = !s
     ? state.loading
@@ -929,7 +940,8 @@ function renderViewport(option) {
       (e) => e.dataset[field] === key && e.dataset.i === focused.dataset.i
     )
     next?.focus({ preventScroll: true })
-    next?.setSelectionRange(start, end)
+    next?.setSelectionRange(start, end, focused.selectionDirection)
+    if (next) next.scrollTop = scrollTop
   }
 }
 
@@ -1514,6 +1526,8 @@ els.viewport.addEventListener('keydown', (e) => {
     void handleAction(submit)
 })
 els.viewport.addEventListener('input', ({ target }) => {
+  if (target.matches?.('.ui-autogrow textarea'))
+    target.parentElement.dataset.replicatedValue = target.value
   if (target.dataset.reply) state.drafts.set(target.dataset.reply, target.value)
   if (target.dataset.answer) {
     const draft = state.answers.get(target.dataset.answer)

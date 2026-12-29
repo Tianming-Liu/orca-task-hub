@@ -1,8 +1,10 @@
+// @ts-ignore Shared browser module
+import { draftText } from './envelope.js'
 import type { Action, Question } from './protocol'
 import { translate } from './i18n'
 
 export function answer(item: Question, action: Extract<Action, { kind: 'decide' }>, language?: string) {
-  const note = action.note.trim()
+  const note = draftText(action.note)
   const lines = item.decisions.flatMap((d, i) => {
     const indexes = [...new Set(action.choices[i] ?? [])]
     const other = action.other?.[i]?.trim()

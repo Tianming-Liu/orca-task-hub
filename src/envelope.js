@@ -6,3 +6,9 @@ export function stripEnvelope(text) {
     .replace(/<<<|>>>/g, ' ')
     .trim()
 }
+
+// Keep intentional blank lines and indentation, but reject whitespace-only drafts.
+export function draftText(value) {
+  const trimmed = value.trim()
+  return trimmed && value.includes('\n') ? value : trimmed
+}

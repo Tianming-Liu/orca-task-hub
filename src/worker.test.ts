@@ -447,7 +447,7 @@ test('模拟 execFile 解析选项、单选多选、纯文本和并发锁定，�
       w.request('hub.act', { kind: 'decide', binding, eventId, choices, note })
     await Promise.all([submit('e0', [[0], [0, 1]], 'OK'), submit('e0', [[1], [1]])])
     await submit('e1', [[1]])
-    await submit('e2', [], '$(echo hi)')
+    await submit('e2', [], '$(echo hi)\n下一行\n')
     await submit('e3', [[], [1]])
     await submit('e4', [[1], [0, 1]])
     await w.request('hub.act', {
@@ -459,7 +459,7 @@ test('模拟 execFile 解析选项、单选多选、纯文本和并发锁定，�
       [
         '[Task Hub decision item#0]\n- Q1 → A\n- Q2 → A, B\nOK',
         '[Task Hub decision item#1] Q1 → B',
-        '[Task Hub decision item#2] $(echo hi)',
+        '[Task Hub decision item#2] $(echo hi)\n下一行\n',
         '[Task Hub decision item#3]\n- Q2 → B',
         '[Task Hub decision item#4]\n- Q1 → B\n- Q2 → A, B',
         '[Task Hub decision item#5]\n- Q1 → 自定义\n- Q2 → B, extra'
@@ -714,11 +714,11 @@ test('真实参数模拟全文与快捷回复，保留代码、排除静默消�
         { role: 'assistant', text }
       ]
     })
-    const s = await w.request('hub.act', { kind: 'reply-session', binding, text: '  - ok $(echo hi)  ' })
+    const s = await w.request('hub.act', { kind: 'reply-session', binding, text: '- ok $(echo hi)\n下一行\n' })
     assert.equal(s.reads?.[JSON.stringify([c.botName, c.chatId])], c.replySignature)
     assert.deepEqual(calls, [
       ['agent', 'read', id, '--limit', '16', '--json'],
-      ['agent', 'send', '--id', id, '--text=- ok $(echo hi)', '--json'],
+      ['agent', 'send', '--id', id, '--text=- ok $(echo hi)\n下一行\n', '--json'],
       ['worktree', 'set', '--worktree', 'home', '--read', '--json']
     ])
     assert.deepEqual(w.refusals, [])

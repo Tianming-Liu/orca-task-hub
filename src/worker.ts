@@ -1,3 +1,5 @@
+// @ts-ignore Shared browser module
+import { draftText } from './envelope.js'
 // @ts-ignore Shared with the panel so sidebar clearing follows the visible session list.
 import { activeRows } from './panel-view.js'
 import { answer } from './decisions'
@@ -442,7 +444,7 @@ export async function start(
   async function act(action: Action): Promise<Snapshot> {
     if (action.kind === 'reply-session') {
       const c = lookup(sessions, action.binding)
-      const text = action.text.trim()
+      const text = draftText(action.text)
       if (!c || !text || replying.has(bindingKey(c))) throw Error('Reply unavailable')
       replying.add(bindingKey(c))
       try {
