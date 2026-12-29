@@ -13,8 +13,8 @@ When bots run in separate Orca workspaces and on paired hosts, checking each cha
 
 ![Light and dark Active panels with an unread reply, a decision and a remote run](media/cover.png)
 
-- **Intervention-Only Color** — Routine activity stays monochrome. Purple flags decisions and permissions. Blue marks important unread replies and due reminders.
-- **Progressive Session Lifecycle** — Move a conversation through `NORMAL ⇄ WATCH ⇄ TASK` as it needs more or less attention.
+- **Intervention-Only Color** — Routine activity stays monochrome. Purple flags decisions and permissions. Blue marks important unread replies and schedule risks.
+- **Progressive Session Lifecycle** — In `NORMAL ⇄ WATCH ⇄ TASK`, **Active** is a curated watchlist. Only sessions added via **+ Add Session** or linked to open tasks appear. **Ignore** removes the session and unlinks any open task without deleting it. New activity never adds it back.
 - **Zero Focus Hijack** — Background refreshes and local tests leave your current window focused.
 
 ## Core Workflows
@@ -37,17 +37,18 @@ When bots run in separate Orca workspaces and on paired hosts, checking each cha
 
 ### 3. Structured Task Planning & Graded Reminders
 
-![Two rows of task controls, a due review and a remote task with scheduling controls open](media/feature-03-tasks.png)
+![Task cards and schedule controls](media/feature-03-tasks.png)
 
-- Choose **Task** on a session or **+ New Task** for a standalone item. Filter by Doing, Today or Later, then narrow any view to **P0–P1**.
-- Group by schedule or priority and save Smart or Manual sorting. Expand a card to set a target or review it in 30 minutes or two hours. **To Watch** keeps the original chat on the Active watch list and deletes the task, including its schedule, notes and alias. With Mirror enabled, the deletion syncs to the other device.
-- **P0** alerts on decisions, unread replies, targets and reviews. By default, P0 sends one follow-up after 30 minutes only if a **Needs you** question remains unanswered or a new reply remains unread. **P1** covers decisions, targets and reviews. **P2** covers targets and reviews. **P3** only alerts on reviews and skips unread counts.
+- Choose **Task** on a session or **+ New Task** for a standalone item. Set a goal, priority and quick deadline. Bound tasks can use **Agent Estimate**. Doing, Today and Later update automatically.
+- The agent checks feasibility on its first reply and checks off roughly four-hour Todo lists during the configurable **14:00–22:00** workday. Only unattended runs need an optional overnight **[AUTO]** checkpoint. Expand a card to check items or request a new plan.
+- Schedule alerts cover explicit deadline risks and stalled progress only. **Dismiss** hides the current Decision across paired hosts without replying. **Status?** asks for progress and refreshed checklists without interrupting background work.
+- **To Watch** keeps the chat on the Active watch list and deletes the task and its schedule on paired hosts.
 
 ### 4. Paired-Host Mirror Sync & Pluggable TUI Presets
 
 ![Notification rules and paired hosts alongside Checkout, Mono and Soft cards](media/feature-04-sync-themes.png)
 
-- **Sessions** brings remote conversations into Active. **Mirror** shares pins, watches, ignored chats, read markers, tasks, bindings, grouping, sorting and reminder rules.
+- **Sessions** makes remote conversations available in the session picker. **Mirror** shares pins, watches, ignored chats, read markers, tasks, bindings, grouping, sorting and reminder rules.
 - In **Notification rules**, adjust P0–P3 alerts and switch between EN and CN. Language, Follow and host selections stay local.
 - Preview **Checkout**, **Mono** or **Soft** without changing the layout. To add a preset, define its colors in `src/styles/presets.css` and register it in `src/panel-ui.js`.
 
@@ -63,7 +64,7 @@ orca plugin install Tianming-Liu/orca-task-hub
 2. On the primary machine, click the two-slider icon in the Task Hub toolbar to open **Notification rules**. Under **Environments & Sync**, enable **Local Sync Hub**. Keep the plugin running.
 3. On the secondary machine, enable **Sessions** and **Mirror** for that host. Select one hub only. Allow a few 15-second cycles for the first sync.
 
-Sync uses Orca’s paired connection without a third-party cloud. The hub creates a hidden Git repository at `~/.orca/plugin-data/task-hub-sync/hub-repo` and stores one snapshot per `runtimeId` in a worktree comment (`worktree set --comment`). Offline hosts keep their cached list and retry independently. On reconnect, a hybrid logical clock (HLC) resolves conflicts per key. Compact deletion markers prevent old records from reappearing.
+Sync uses Orca’s paired connection without a third-party cloud. The hub creates a hidden Git repository at `~/.orca/plugin-data/task-hub-sync/hub-repo` and stores one snapshot per persistent writer ID (retained across Orca restarts) in a worktree comment (`worktree set --comment`). Offline hosts keep their cached list and retry independently. On reconnect, a hybrid logical clock (HLC) resolves conflicts per key. Compact deletion markers prevent old records from reappearing.
 
 **Use trusted hosts only.** Anyone who can read worktree metadata can see task text and read markers, which may include replies. Disabling sync retains existing data. At the 128 KB compressed snapshot limit, writes pause with a warning and edits remain local.
 
@@ -72,7 +73,7 @@ Sync uses Orca’s paired connection without a third-party cloud. The hub create
 | Capability | Purpose |
 | --- | --- |
 | `storage:own` | Save tasks, watches, read markers and preferences |
-| `notifications:show` | Show local alerts for permissions, replies and deadlines |
+| `notifications:show` | Show local alerts for permissions, replies and schedule risks |
 | `agent:read` | Track agent status and refresh sessions |
 | `workspace:write` | Open a remote bot’s workspace on this client when you click its title |
 

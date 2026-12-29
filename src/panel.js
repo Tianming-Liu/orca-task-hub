@@ -1,3 +1,4 @@
+import { slots } from './slots.js'
 import { draftText } from './envelope.js'
 import { decodeKey } from './keys.js'
 import { translatePanel } from './panel-i18n.js'
@@ -5,30 +6,20 @@ const english = () => state.snapshot?.settings?.language !== 'zh'
 const tr = (text) => translatePanel(text, english())
 const taskLabel = () => tr('任务').toUpperCase()
 const tasksLabel = () => (english() ? 'TASKS' : '任务')
-const localDue = (value) =>
-  value.replace(
-    /目标|回看|已到期/g,
-    (word) => (english() && word === '已到期' ? ' ' : '') + tr(word)
-  )
 import {
   BUCKETS,
   BUCKET_LABELS,
   BUCKET_SHORT_LABELS,
   PRIORITIES,
-  REMINDER_PRESETS,
   RULE_NAMES,
   RULE_NOTES,
-  TARGET_PRESETS,
   TIMEOUT_PRESETS,
   bindingKey,
   cleanSnippet,
   computeTelemetry,
-  detectReminderPreset,
-  detectTargetPreset,
   activeRows,
   formatAge,
   formatClock,
-  formatDue,
   formatSyncTime,
   groupTasks,
   matchesTask,
@@ -89,7 +80,7 @@ const state = {
   tray: '',
   answers: new Map(),
   sending: new Set(),
-  modal: null // null | { kind: 'task', taskId: string | null, draft, customMinutes, customDate, error } | { kind: 'rules', timeout, error }
+  modal: null // null | { kind: 'task', taskId: string | null, draft, error } | { kind: 'rules', timeout, error }
 }
 
 if (!PRESETS.includes(state.preset)) state.preset = 'checkout'
@@ -127,14 +118,14 @@ async function runAction(action, { closeModal = false, isRefresh = false } = {})
     renderHeader()
   }
   try {
-    const sending = ['decide', 'reply-session'].includes(action.kind)
+    const sending = ['status', 'decide', 'reply-session'].includes(action.kind)
     const before = sending && lookupSession(state.snapshot.sessions, action.binding)
     const baseline = before && progressKey(before)
     const next = await window.orca.plugin.request('hub.act', action)
     if (before) {
       const key = bindingKey(before)
-      if (action.kind === 'decide') state.answers.delete(JSON.stringify([key, action.eventId]))
-      else state.drafts.delete(key)
+      if (action.kind === 'decide') clearDrafts(key, action.eventId)
+      else if (action.kind === 'reply-session') state.drafts.delete(key)
       const receipt = { baseline, eventId: action.eventId }
       state.receipts.set(key, receipt)
       setTimeout(() => {
@@ -143,6 +134,10 @@ async function runAction(action, { closeModal = false, isRefresh = false } = {})
         renderViewport()
       }, 2200)
     }
+    if (next.planSendFailed)
+      state.error = english()
+        ? 'Task saved. Plan request failed. Retry with Re-plan.'
+        : '任务已保存，排期请求发送失败，请点击重排期重试。'
     state.snapshot = next
     state.loading = false
     if (closeModal) state.modal = null
@@ -173,34 +168,19 @@ async function runAction(action, { closeModal = false, isRefresh = false } = {})
   }
 }
 
-function openTaskModal(taskId = null) {
+function openTaskModal(taskId = null, binding = null) {
   const s = state.snapshot
   if (!s) return
   const task = taskId ? s.tasks.find((t) => t.id === taskId) : null
   state.modal = {
     kind: 'task',
     taskId: task?.id ?? null,
-    draft: task
-      ? {
-          title: task.alias || task.title,
-          notes: task.notes ?? '',
-          priority: task.priority,
-          bucket: task.bucket,
-          binding: task.binding ?? null,
-          reminderAt: task.reminderAt ?? null,
-          targetAt: task.targetAt ?? null
-        }
-      : {
-          title: '',
-          notes: '',
-          priority: 'P1',
-          bucket: 'today',
-          binding: null,
-          reminderAt: null,
-          targetAt: null
-        },
-    customMinutes: '',
-    customDate: '',
+    draft: {
+      title: task?.alias || task?.title || lookupSession(s.sessions, binding)?.title || '',
+      priority: task?.priority || 'P1',
+      targetSlot: task?.targetSlot === 'agent_estimate' ? 'agent_estimate' : undefined,
+      binding: task?.binding ?? binding
+    },
     error: ''
   }
   renderModal()
@@ -212,6 +192,8 @@ function openRulesModal() {
   if (!s) return
   state.modal = {
     kind: 'rules',
+    start: s.settings?.workStartHour ?? 14,
+    end: s.settings?.workEndHour ?? 22,
     timeout: String(s.rules.P0.timeoutMinutes ?? 30),
     error: ''
   }
@@ -225,25 +207,6 @@ function closeModal() {
 }
 
 const priorityOptions = PRIORITIES.map((p) => [p, p])
-const bucketOptions = (names) => BUCKETS.map((b) => [b, tr(names[b])])
-
-function timeSegment(reminder, selected, id) {
-  const modal = id === undefined
-  const options = reminder
-    ? REMINDER_PRESETS.map((r) => [r.key, r.label])
-    : TARGET_PRESETS.map((h) => [String(h), `${h}:00`])
-  const field = reminder ? 'remind' : 'target'
-  options.push(['clear', tr('清除'), modal ? `modal-${field}-clear` : `clear-${field}`])
-  return segment(
-    modal ? `modal-${field}-preset` : `quick-${field}`,
-    reminder ? tr('回看提醒') : tr('目标时间'),
-    options,
-    selected,
-    reminder ? 'mins' : 'hour',
-    id
-  )
-}
-
 function renderHeader() {
   const s = state.snapshot
   const follow = s?.follow ?? true
@@ -281,7 +244,7 @@ function renderBanner() {
 function renderTabs() {
   const m = computeTelemetry(state.snapshot)
   const tabs = [
-    ['active', tr('活跃会话'), activeRows(state.snapshot).length],
+    ['active', tr('活跃会话'), m.sessionCount],
     ['all', tasksLabel(), m.activeTaskCount]
   ]
   els.tabs.innerHTML = tabs
@@ -396,12 +359,27 @@ function sessionRow(card, snapshot) {
         }
       )
     : button('plan', taskLabel(), { title: tr('转为任务'), small: true, symbol: 'plan', data })
-  const due = ['reminderAt', 'targetAt']
-    .filter((field) => task?.[field] != null)
-    .map((field) => formatDue(task[field], snapshot.now, field))
-    .filter((d) => inTasks || d.overdue)
-    .map((d) => tag(localDue(d.text), d.overdue ? 'due' : '', 'clock'))
-    .join('')
+  const cp =
+    task?.checkpoints?.find((c) => c.items.some((i) => !(i.manualDone ?? i.agentDone ?? i.done))) ??
+    task?.checkpoints?.at(-1)
+  const progress = cp
+    ? (cp.auto ? 'AUTO ' : '') +
+      formatClock(cp.endAt).slice(-5) +
+      ' ' +
+      cp.items.filter((i) => i.manualDone ?? i.agentDone ?? i.done).length +
+      '/' +
+      cp.items.length
+    : task?.targetAt
+      ? formatClock(task.targetAt)
+      : task?.planStatus === 'pending'
+        ? english()
+          ? 'Awaiting plan'
+          : '待排期'
+        : ''
+  const due =
+    task && !task.done && (inTasks || task.risk) && (progress || task.risk)
+      ? tag((task.risk ? '⚠ ' : '') + progress, task.risk ? 'due' : '', 'clock')
+      : ''
   const message =
     sessionMessage(c, task?.notes) || (binding && (!c || c.stale) ? tr('会话不可用') : '—')
   const key = c && bindingKey(c)
@@ -424,8 +402,9 @@ function sessionRow(card, snapshot) {
         key
           ? `<div class="ui-preview">${preview}
             <div class="ui-preview-actions">
-              <button type="button" class="ui-reply-link" data-action="full-message" ${c.envOffline ? 'disabled' : ''} data-key="${esc(key)}" aria-expanded="${expanded}">${glyph(expanded ? 'up' : 'down')}${expanded ? (english() ? 'Hide message' : '收起全文') : english() ? 'Full message' : '展开全文'}</button>
-              <button type="button" class="ui-reply-link" data-action="toggle-reply" ${c.envOffline ? 'disabled' : ''} data-key="${esc(key)}" aria-expanded="${replying}">${glyph(replying ? 'up' : 'down')}${replying ? (english() ? 'Hide reply' : '收起回复') : english() ? 'Reply' : '回复'}</button>
+              <button type="button" class="ui-reply-link" data-action="full-message" ${c.envOffline ? 'disabled' : ''} data-key="${esc(key)}" aria-expanded="${expanded}">${glyph(expanded ? 'up' : 'down')}${english() ? 'Full message' : '展开全文'}</button>
+              <button type="button" class="ui-reply-link" data-action="toggle-reply" ${c.envOffline ? 'disabled' : ''} data-key="${esc(key)}" aria-expanded="${replying}">${glyph(replying ? 'up' : 'down')}${english() ? 'Reply' : '回复'}</button>
+              <button type="button" class="ui-reply-link" data-action="status" ${inTasks && task && !task.done ? 'data-task="' + esc(task.id) + '"' : ''} data-key="${esc(key)}" ${c.envOffline || state.sending.has(key) ? 'disabled' : ''}>${english() ? 'Status?' : '问进度'}</button>
             </div></div>`
           : preview
       }
@@ -451,24 +430,19 @@ function renderTaskOps(task, now) {
     [
       tr('级别'),
       segment('set-priority', tr('优先级'), priorityOptions, task.priority, 'priority', id)
-    ],
-    [
-      tr('排期'),
-      segment(
-        'set-bucket',
-        tr('排期桶'),
-        bucketOptions(BUCKET_SHORT_LABELS),
-        task.bucket,
-        'bucket',
-        id
-      )
     ]
   ]
-  if (!done)
-    rows.push(
-      [tr('提醒'), timeSegment(true, detectReminderPreset(task.reminderAt, now), id)],
-      [tr('目标'), timeSegment(false, detectTargetPreset(task.targetAt), id)]
+  if (!done && task.binding)
+    rows.push([
+      tr('排期'),
+      button('replan', english() ? 'Re-plan' : '重排期', { small: true, data: { id } })
+    ])
+  const todo = (task.checkpoints ?? [])
+    .map(
+      (cp) =>
+        `<section class="hub-list"><strong>${esc(cp.label)}</strong>${cp.items.map((i) => button('check', i.text, { pressed: i.manualDone ?? i.agentDone ?? i.done, small: true, data: { id, item: i.id, done: !(i.manualDone ?? i.agentDone ?? i.done) } })).join('')}</section>`
     )
+    .join('')
   const ids = visibleGroup(id)
   const move = (dir, name, icon) =>
     button('move-task', tr(name), {
@@ -481,6 +455,7 @@ function renderTaskOps(task, now) {
     button(action, text, { icon, data: { id, ...data }, small: true, variant })
   return `
     <div class="tui-ops" role="region" aria-label="${tr('任务快捷操作抽屉')}">
+      ${task.riskText ? label(task.riskText) : ''}${todo}
       ${rows.map(([name, control]) => `<div class="tui-ops-row">${label(name)}${control}</div>`).join('')}
       <div class="tui-ops-actions">
         ${done ? '' : move(-1, '上移', 'raise') + move(1, '下移', 'lower')}
@@ -565,9 +540,15 @@ function recommendedChoices({ replies, multi }) {
   return multi ? indexes : indexes.slice(0, 1)
 }
 
+function clearDrafts(session, event) {
+  for (const key of state.answers.keys()) {
+    const [owner, id] = JSON.parse(key)
+    if (owner === session && (!event || id === event)) state.answers.delete(key)
+  }
+}
 function canSubmitAnswer({ choices, other, note }) {
   return (
-    choices.some((selected) => selected.length > 0) ||
+    choices.some((selected) => Array.isArray(selected) && selected.length > 0) ||
     other.some((o) => o.selected && o.text.trim()) ||
     note.trim().length > 0
   )
@@ -588,7 +569,7 @@ function otherRow(draft, key, i, multi) {
 function selectOther(input, selected) {
   const { answer, i } = input.dataset
   const draft = state.answers.get(answer)
-  if (draft.other[i].selected === selected) return
+  if (!draft?.other?.[i] || draft.other[i].selected === selected) return
   draft.other[i].selected = selected
   const row = input.closest('.ui-other')
   const multi = row.dataset.multi === 'true'
@@ -616,12 +597,13 @@ function updateSubmit(input, draft) {
 function decisionAddon(c, pending) {
   if (!pending.length) return ''
   const session = bindingKey(c)
-  const keyFor = (item) => JSON.stringify([session, item.eventId])
+  const keyFor = (item) =>
+    JSON.stringify(c.decisionSig ? [session, item.eventId, c.decisionSig] : [session, item.eventId])
   const open = state.tray === session
   return `<div class="ui-decision-addon">
-    <button type="button" class="ui-decision-head" data-action="tray" data-key="${esc(session)}" aria-expanded="${open}">
+    <div class="ui-decision-head-row"><button type="button" class="ui-decision-head" data-action="tray" data-key="${esc(session)}" aria-expanded="${open}">
       <strong>${glyph('diamond')}${tr('待拍板')}</strong>${label(decisionPrompt(pending[0]), 'ui-truncate')}${glyph(open ? 'up' : 'down')}
-    </button>
+    </button>${button('dismiss-decision', english() ? 'DISMISS' : '忽略', { small: true, data: { key: session, sig: c.decisionSig } })}</div>
     ${
       open
         ? pending
@@ -632,6 +614,12 @@ function decisionAddon(c, pending) {
                 other: item.decisions.map(() => ({ selected: false, text: '' })),
                 note: ''
               }
+              draft.choices = item.decisions.map((_, i) =>
+                Array.isArray(draft.choices?.[i]) ? draft.choices[i] : []
+              )
+              draft.other = item.decisions.map(
+                (_, i) => draft.other?.[i] ?? { selected: false, text: '' }
+              )
               state.answers.set(key, draft)
               const questions = item.decisions
                 .map((d, i) => {
@@ -686,7 +674,8 @@ function decisionAddon(c, pending) {
 }
 
 function renderActive(s) {
-  const rows = activeRows(s).filter(
+  const all = activeRows(s)
+  const rows = all.filter(
     (r) =>
       state.filter === 'all' || (state.filter === 'pending' ? r.pending : r.kind === state.filter)
   )
@@ -713,7 +702,7 @@ function renderActive(s) {
   </div>`
   return `<div class="tui-list">${
     rows.map((r) => sessionRow(r, s)).join('') ||
-    `<div class="tui-empty-box">${tr('暂无匹配会话')}</div>`
+    `<div class="tui-empty-box">${all.length ? tr('暂无匹配会话') : tr('暂无盯盘会话。点右上角「+ 加入会话」挑选需要跟进的会话。')}</div>`
   }</div>`
 }
 
@@ -947,8 +936,8 @@ function renderViewport(option) {
 
 function renderFooter() {
   const s = state.snapshot
-  const m = computeTelemetry(s)
   const rows = activeRows(s)
+  const m = computeTelemetry(s, rows)
   const count = (icon, name, n) => {
     if (!n) return ''
     const content = glyph(icon) + label(name + ' ' + n)
@@ -972,7 +961,7 @@ function renderFooter() {
           '/' +
           m.activeTaskCount
       )
-    : count('', 'P0', m.p0) + count('clock', tr('提醒'), m.reminders)
+    : count('', 'P0', m.p0) + count('clock', english() ? 'Risk' : '风险', m.overdue)
   els.footer.innerHTML = `<div class="tui-footer-group">${response || label(tr('无待响应'))}
     ${count('running', tr('运行'), rows.filter((r) => r.c.running).length)}</div>
     <div class="tui-footer-group">${taskSummary || label(tasksLabel() + ' ' + m.activeTaskCount)}</div>
@@ -1076,6 +1065,7 @@ function renderRules(m, s) {
           </div>`
         }).join('')}
       </div>
+      ${field(english() ? 'Work hours' : '工作时间', `<div class="hub-hours">${input('work-start', 'start', m.start, '14', 'type="number" min="0" max="23"')}–${input('work-end', 'end', m.end, '22', 'type="number" min="1" max="24"')}</div>`)}
       ${field(
         tr('P0 超时催办间隔'),
         timeout +
@@ -1136,8 +1126,9 @@ function renderModal() {
 
   const task = m.taskId ? s.tasks.find((t) => t.id === m.taskId) : null
   const d = m.draft
-  const reminder = m.customMinutes || detectReminderPreset(d.reminderAt, s.now)
-  const target = m.customDate ? 'custom' : detectTargetPreset(d.targetAt)
+  const options = slots(s.now, s.settings, !!d.binding)
+  if (!options.some((o) => o.id === d.targetSlot))
+    d.targetSlot = task && task.targetAt && !m.changed ? undefined : options[0].id
   const bindings = `<select id="modal-binding" class="ui-input" name="binding">
     <option value="-" ${!d.binding ? 'selected' : ''}>${tr('无绑定（独立任务）')}</option>
     ${s.sessions
@@ -1158,28 +1149,9 @@ function renderModal() {
           input('modal-title', 'title', d.title, tr('输入任务标题…'), 'maxlength="120"'),
           'modal-title'
         )}
-        ${field(tr('备注说明'), input('modal-notes', 'notes', d.notes, tr('补充上下文或下一步行动…'), 'maxlength="300"'), 'modal-notes')}
         ${field(tr('优先级'), segment('modal-priority', tr('优先级'), priorityOptions, d.priority, 'priority'))}
-        ${field(tr('排期桶'), segment('modal-bucket', tr('排期桶'), bucketOptions(BUCKET_LABELS), d.bucket, 'bucket'))}
         ${field(tr('绑定跨 Bot 会话'), bindings, 'modal-binding')}
-        ${field(
-          tr('回看提醒'),
-          timeSegment(true, reminder) +
-            input('modal-minutes', 'customMinutes', m.customMinutes, tr('自定义分钟数，如 45')),
-          'modal-minutes',
-          m.customMinutes
-            ? `+${m.customMinutes}m`
-            : d.reminderAt
-              ? formatClock(d.reminderAt)
-              : tr('未设置')
-        )}
-        ${field(
-          tr('目标时间'),
-          timeSegment(false, target) +
-            input('modal-date', 'customDate', m.customDate, 'YYYY-MM-DD HH:mm'),
-          'modal-date',
-          m.customDate || (d.targetAt ? formatClock(d.targetAt) : tr('未设置'))
-        )}
+        ${field(tr('目标时间'), `<div class="hub-slots">${options.map((o) => button('slot', o.label, { small: true, pressed: d.targetSlot === o.id, data: { slot: o.id } })).join('')}</div>`, '', !d.targetSlot && task?.targetAt ? formatClock(task.targetAt) : '')}
       </div>
       <div class="tui-modal-foot">
         ${task ? button('modal-delete', tr('删除'), { variant: 'urgent' }) : label(tr('ESC 取消'))}
@@ -1276,8 +1248,35 @@ function handleAction(el) {
         kind: action,
         binding: fromButton(el)
       })
-    case 'watch':
     case 'plan':
+      return openTaskModal(null, fromButton(el))
+    case 'dismiss-decision':
+      clearDrafts(el.dataset.key)
+      if (state.tray === el.dataset.key) state.tray = ''
+      return runAction({ kind: action, binding: decodeKey(el.dataset.key), sig: el.dataset.sig })
+    case 'status': {
+      const { key } = el.dataset
+      if (state.sending.has(key) || state.receipts.has(key)) return
+      state.sending.add(key)
+      return runAction({
+        kind: action,
+        binding: decodeKey(key),
+        ...(el.dataset.task ? { taskId: el.dataset.task } : {})
+      }).finally(() => {
+        state.sending.delete(key)
+        renderViewport()
+      })
+    }
+    case 'check':
+      return runAction({
+        kind: action,
+        id: el.dataset.id,
+        item: el.dataset.item,
+        done: el.dataset.done === 'true'
+      })
+    case 'replan':
+      return runAction({ kind: action, id: el.dataset.id })
+    case 'watch':
     case 'dismiss':
       state.filter = 'all'
       return runAction({ kind: action, binding: fromButton(el) }, { closeModal: true })
@@ -1295,9 +1294,11 @@ function handleAction(el) {
       return renderViewport()
     case 'choose': {
       const { key, i, j, multi } = el.dataset
-      const { choices, other } = state.answers.get(key)
+      const draft = state.answers.get(key)
+      if (!draft?.other?.[i]) return
+      const { choices, other } = draft
       if (multi !== 'true') other[i].selected = false
-      const old = choices[i]
+      const old = Array.isArray(choices?.[i]) ? choices[i] : []
       choices[i] = old.includes(+j)
         ? old.filter((x) => x !== +j)
         : multi === 'true'
@@ -1309,10 +1310,15 @@ function handleAction(el) {
     case 'submit-answer': {
       const { key } = el.dataset
       if (state.sending.has(key) || s.sent?.includes(key)) return
-      const [session, eventId] = JSON.parse(key)
+      const [session, eventId, sig] = JSON.parse(key)
       const binding = decodeKey(session)
       const draft = state.answers.get(key)
-      if (!canSubmitAnswer(draft)) return
+      if (
+        !draft ||
+        (sig && lookupSession(s.sessions, binding)?.decisionSig !== sig) ||
+        !canSubmitAnswer(draft)
+      )
+        return
       const { choices, note } = draft
       state.sending.add(key)
       renderViewport()
@@ -1320,7 +1326,7 @@ function handleAction(el) {
         kind: 'decide',
         binding,
         eventId,
-        choices: choices.map((indexes) => [...indexes]),
+        choices: draft.other.map((_, i) => (Array.isArray(choices?.[i]) ? [...choices[i]] : [])),
         other: draft.other.map((o) => (o.selected ? o.text.trim() : '')),
         note
       }).finally(() => {
@@ -1358,22 +1364,6 @@ function handleAction(el) {
       return
     case 'set-priority':
       return runAction({ kind: 'edit', id: el.dataset.id, edit: { priority: el.dataset.priority } })
-    case 'set-bucket':
-      return runAction({ kind: 'edit', id: el.dataset.id, edit: { bucket: el.dataset.bucket } })
-    case 'quick-remind':
-      return runAction({
-        kind: 'edit',
-        id: el.dataset.id,
-        edit: { reminderAt: Date.now() + Number(el.dataset.mins) * 60000 }
-      })
-    case 'clear-remind':
-      return runAction({ kind: 'edit', id: el.dataset.id, edit: { reminderAt: null } })
-    case 'quick-target': {
-      const at = new Date().setHours(Number(el.dataset.hour), 0, 0, 0)
-      return runAction({ kind: 'edit', id: el.dataset.id, edit: { targetAt: at } })
-    }
-    case 'clear-target':
-      return runAction({ kind: 'edit', id: el.dataset.id, edit: { targetAt: null } })
     case 'move-task':
       return moveTask(el.dataset.id, Number(el.dataset.dir))
     case 'mark-read':
@@ -1418,13 +1408,26 @@ function handleAction(el) {
       return
     case 'save-timeout': {
       if (state.modal?.kind !== 'rules' || !s) return
+      const { start, end } = state.modal
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end > 24 ||
+        start >= end
+      ) {
+        state.modal.error = english()
+          ? 'Use whole hours, 0 ≤ start < end ≤ 24'
+          : '请输入整数小时，0 ≤ 开始 < 结束 ≤ 24'
+        return renderModal()
+      }
       const n = Number(state.modal.timeout)
       if (!Number.isSafeInteger(n) || n < 1) {
         state.modal.error = tr('超时催办间隔需为正整数分钟')
         return renderModal()
       }
       return runAction(
-        { kind: 'rule', priority: 'P0', rule: { ...s.rules.P0, timeoutMinutes: n } },
+        { kind: 'rule', start, end, priority: 'P0', rule: { ...s.rules.P0, timeoutMinutes: n } },
         { closeModal: true }
       )
     }
@@ -1434,43 +1437,10 @@ function handleAction(el) {
         renderModal()
       }
       return
-    case 'modal-bucket':
-      if (state.modal?.kind === 'task') {
-        state.modal.draft.bucket = el.dataset.bucket
-        renderModal()
-      }
-      return
-    case 'modal-remind-preset':
-      if (state.modal?.kind === 'task') {
-        state.modal.customMinutes = el.dataset.mins
-        state.modal.error = ''
-        renderModal()
-      }
-      return
-    case 'modal-remind-clear':
-      if (state.modal?.kind === 'task') {
-        state.modal.customMinutes = ''
-        state.modal.draft.reminderAt = null
-        state.modal.error = ''
-        renderModal()
-      }
-      return
-    case 'modal-target-preset':
-      if (state.modal?.kind === 'task') {
-        state.modal.customDate = ''
-        state.modal.draft.targetAt = new Date().setHours(Number(el.dataset.hour), 0, 0, 0)
-        state.modal.error = ''
-        renderModal()
-      }
-      return
-    case 'modal-target-clear':
-      if (state.modal?.kind === 'task') {
-        state.modal.customDate = ''
-        state.modal.draft.targetAt = null
-        state.modal.error = ''
-        renderModal()
-      }
-      return
+    case 'slot':
+      state.modal.draft.targetSlot = el.dataset.slot
+      state.modal.changed = true
+      return renderModal()
     case 'modal-delete':
       if (state.modal?.kind === 'task' && state.modal.taskId) {
         return runAction({ kind: 'delete', id: state.modal.taskId }, { closeModal: true })
@@ -1486,6 +1456,7 @@ document.addEventListener('click', (event) => {
   }
   const btn = event.target.closest('[data-action]')
   if (!btn) return
+  if (btn.dataset.action === 'dismiss-decision') event.stopPropagation?.()
   if (btn.dataset.action === 'other') {
     const input = btn.querySelector('input')
     const toggle = btn.querySelector('button')
@@ -1531,6 +1502,7 @@ els.viewport.addEventListener('input', ({ target }) => {
   if (target.dataset.reply) state.drafts.set(target.dataset.reply, target.value)
   if (target.dataset.answer) {
     const draft = state.answers.get(target.dataset.answer)
+    if (!draft) return
     const { i } = target.dataset
     if (i === undefined) draft.note = target.value
     else {
@@ -1548,15 +1520,14 @@ els.modal.addEventListener('input', (event) => {
     els.modal.querySelector('#results').innerHTML = pickerRows(target.value)
     return
   }
+  if (state.modal.kind === 'rules' && ['start', 'end'].includes(target.name))
+    state.modal[target.name] = target.value === '' ? NaN : Number(target.value)
   if (state.modal.kind === 'rules' && target.name === 'timeout') {
     state.modal.timeout = target.value
     return
   }
   if (state.modal.kind === 'task') {
     if (target.name === 'title') state.modal.draft.title = target.value
-    else if (target.name === 'notes') state.modal.draft.notes = target.value
-    else if (target.name === 'customMinutes') state.modal.customMinutes = target.value
-    else if (target.name === 'customDate') state.modal.customDate = target.value
   }
 })
 
@@ -1567,6 +1538,7 @@ els.modal.addEventListener('change', (event) => {
     const val = target.value
     const found = state.snapshot.sessions.find((c) => bindingKey(c) === val)
     state.modal.draft.binding = found ? decodeKey(bindingKey(found)) : null
+    renderModal()
   }
 })
 
@@ -1578,15 +1550,14 @@ els.modal.addEventListener('submit', (event) => {
     : null
   const result = validateTaskForm({
     draft: state.modal.draft,
-    task,
-    customMinutes: state.modal.customMinutes,
-    customDate: state.modal.customDate
+    task
   })
   if (result.error) {
     state.modal.error = tr(result.error)
     renderModal()
     return
   }
+  if (result.changes.targetSlot === undefined) delete result.changes.targetSlot
   const action = task
     ? { kind: 'edit', id: task.id, edit: result.changes }
     : { kind: 'create', edit: result.changes }

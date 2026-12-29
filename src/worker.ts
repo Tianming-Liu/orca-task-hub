@@ -1,10 +1,26 @@
+import {
+  eligibleReply,
+  captureBaseline,
+  fullMsgHash,
+  assistantHistory,
+  scheduleDigest,
+  hash,
+  parsePlan,
+  parseTriggerSig,
+  nextClock,
+  clockText,
+  reconcileItems,
+  shortId,
+  handshake,
+  statusText
+} from './schedule'
 // @ts-ignore Shared browser module
 import { draftText } from './envelope.js'
 // @ts-ignore Shared with the panel so sidebar clearing follows the visible session list.
 import { activeRows } from './panel-view.js'
 import { answer } from './decisions'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { cleanState, capture, migrate, merge, slots, type Mirror } from './sync'
+import { cleanState, capture, resume, merge, slots, rememberLocal, reconcileHosts, type Mirror } from './sync'
 import {
   scoped,
   runtime,
@@ -50,6 +66,13 @@ export function sanitizeJson(value: Snapshot | Transcript | null | undefined) {
   return JSON.parse(JSON.stringify(value ?? fallback()))
 }
 
+export function resolveHost(h: Environment, state: State): Environment {
+  const prior = state.environments?.[h.id]
+  const same = !h.installationId || !prior?.installationId || h.installationId === prior.installationId
+  const known = (same && prior?.runtimeId) || state.runtimeAliases?.[h.runtimeId]
+  return { ...h, liveRuntimeId: h.runtimeId, runtimeId: validId(known) ? known : h.runtimeId }
+}
+
 let stop: (() => void) | undefined
 export function deactivate() {
   stop?.()
@@ -63,17 +86,16 @@ export async function start(
 ) {
   const run = production ? scoped(raw, 'local') : raw
   let state = ((await orca.storage.get('hub')) as State | null) ?? initialState()
+  let reported: string | undefined
   if (production) {
-    const reported = await run(['status', '--json'], 2000)
+    reported = await run(['status', '--json'], 2000)
       .then(runtime)
       .catch(() => undefined)
-    const id = reported ?? (state.mirror ? state.localRuntimeId : undefined)
-    if (!validId(id)) throw Error('Local runtime unavailable. Restart Task Hub.')
     if (!state.mirror && (await orca.storage.get('hub.v1.backup')) == null) {
       const original = await orca.storage.get('hub')
       if (original) await orca.storage.set('hub.v1.backup', original)
     }
-    state = migrate(state, id)
+    state = resume(state, reported)
     await orca.storage.set('hub', JSON.parse(JSON.stringify(state)))
   }
   if (!production) state = cleanState(state)
@@ -83,9 +105,14 @@ export async function start(
   const circuits = new Map<string, Circuit>()
   const active = new Set<string>()
   const cache = new Map<string, Session[]>()
-  const isLocal = (b: Binding) => b.runtimeId === local
+  function canonical<T extends Binding>(b: T, source = state): T {
+    const owner = b.runtimeId && source.runtimeAliases?.[b.runtimeId]
+    return owner ? { ...b, runtimeId: owner } : b
+  }
+  const isLocal = (b: Binding) => canonical(b).runtimeId === local
   function hostFor(b: Binding) {
-    return hosts.find((h) => h.runtimeId === b.runtimeId && state.environments?.[h.id]?.enabled)
+    const id = canonical(b).runtimeId
+    return hosts.find((h) => h.runtimeId === id && state.environments?.[h.id]?.enabled)
   }
   function route(b: Binding) {
     if (isLocal(b)) return run
@@ -109,7 +136,7 @@ export async function start(
   }
   function mirrorTarget(h: Environment) {
     const cfg = state.syncConfig
-    return cfg?.mode === 'client' && cfg.targetEnvId === h.id && cfg.targetRuntimeId === h.runtimeId
+    return cfg?.mode === 'client' && cfg.targetEnvId === h.id
   }
   function circuitFor(id: string) {
     const circuit = circuits.get(id) ?? new Circuit()
@@ -129,12 +156,7 @@ export async function start(
     let transportFailed = false
     const target = hosts.find(mirrorTarget)
     try {
-      if (
-        cfg.mode === 'client' &&
-        (!target ||
-          cfg.targetRuntimeId !== target.runtimeId ||
-          circuits.get(target.runtimeId)?.retryAt)
-      )
+      if (cfg.mode === 'client' && (!target || circuits.get(target.runtimeId)?.retryAt))
         throw Error('Offline')
       const transport: Run = target
         ? async (args, timeout) => {
@@ -146,15 +168,19 @@ export async function start(
             }
           }
         : run
-      const slot = await slots(transport, local, cfg.mode === 'hub', cfg.hubRepoId)
+      if (!validId(reported)) {
+        reported = await run(['status', '--json'], 2000).then(runtime)
+        await enqueue(() => publish())
+      }
+      const slot = await slots(transport, local, cfg.mode === 'hub', cfg.hubRepoId, state)
       if (stopped || epoch !== generation) return
       const data = await enqueue(async () => {
         if (stopped || epoch !== generation) return
-        await publish(undefined, undefined, slot.peers, slot.repoId)
+        await publish(undefined, undefined, slot)
         return state.mirror
       })
       if (!data || stopped || epoch !== generation) return
-      const saved = await slot.save(data)
+      const saved = await slot.save(data, reported, state.knownLocalRuntimeIds, state.environments)
       if (target && !circuitFor(target.runtimeId).retryAt) circuitFor(target.runtimeId).reset()
       if (epoch === generation) syncStatus = saved ? 'Ready · ' + slot.count : 'Pending'
     } catch (error) {
@@ -162,9 +188,13 @@ export async function start(
         const circuit = circuitFor(target.runtimeId)
         if (!circuit.retryAt) circuit.fail()
         if (circuit.retryAt)
-          sessions = sessions.map((c) =>
-            c.runtimeId === target.runtimeId ? { ...c, envOffline: true } : c
-          )
+          await enqueue(async () => {
+            if (epoch !== generation || stopped) return
+            const owner = state.runtimeAliases?.[target.runtimeId] ?? target.runtimeId
+            sessions = sessions.map((c) =>
+              c.runtimeId === owner ? { ...c, envOffline: true } : c
+            )
+          })
       }
       if (epoch === generation)
         syncStatus = error instanceof Error && error.message === '128 KB' ? '128 KB' : 'Pending'
@@ -188,36 +218,177 @@ export async function start(
     return result
   }
 
-  async function publish(action?: Action, sample?: Session[], peers?: Mirror[], repoId?: string) {
+  const failedReads = new Map<string, { sig: string; retryAt: number; delay: number }>()
+  const reading = new Set<string>()
+  type RunState = {
+    running: boolean
+    runEpoch: number
+    settledIdleEpoch: number
+    runningSig?: string
+  }
+  const runs = new Map<string, RunState>()
+  function observe(c: Session) {
+    const key = bindingKey(c)
+    const run = runs.get(key) ?? { running: false, runEpoch: 0, settledIdleEpoch: 0 }
+    if (c.running && !run.running) {
+      run.runEpoch++
+      delete run.runningSig
+    }
+    run.running = c.running
+    runs.set(key, run)
+  }
+  function needsRead(t: State['tasks'][number], c: Session, run: RunState) {
+    if (t.handshakeState === 'unsent') return false
+    const sig = parseTriggerSig(c)
+    if (c.running) return !!c.replySignature && run.runningSig !== sig
+    return (
+      (t.planStatus === 'pending' && t.handshakeAt != null && !t.lastParsedSig) ||
+      run.settledIdleEpoch < run.runEpoch ||
+      ((!!c.replySignature || t.handshakeState === 'waiting') &&
+        (t.lastParsedSig ?? t.bindingBaseline) !== sig)
+    )
+  }
+  function scan(c: Session) {
+    const key = bindingKey(c)
+    const run = runs.get(key)
+    if (!run || c.stale || c.envOffline || reading.has(key)) return
+    const epoch = run.runEpoch
+    const sig = parseTriggerSig(c)
+    const attempt = JSON.stringify([epoch, sig])
+    const tasks = state.tasks.filter((t) => !t.done && t.binding && bindingKey(t.binding) === key)
+    if (!tasks.some((t) => needsRead(t, c, run))) return
+    if (!isLocal(c) && (!hostFor(c) || circuits.get(c.runtimeId!)?.retryAt)) return
+    const failed = failedReads.get(key)
+    if (failed?.sig === attempt && Date.now() < failed.retryAt) return
+    const client = route(c)
+    // Reserve the read's logical timestamp before releasing the publication queue.
+    state.seenClock = nextClock(state, Date.now())
+    const started = clockText(state.seenClock)
+    reading.add(key)
+    void readSession(client, c.chatId, true)
+      .then(({ messages }) =>
+        enqueue(async () => {
+          const latest = lookup(sessions, c)
+          if (stopped || !latest || run.runEpoch !== epoch || parseTriggerSig(latest) !== sig)
+            return
+          await publish(undefined, undefined, {
+            reply: { key, sig, started, messages, running: c.running }
+          })
+          if (c.running) run.runningSig = sig
+          else run.settledIdleEpoch = epoch
+          failedReads.delete(key)
+        })
+      )
+      .catch(() => {
+        const delay = failed?.sig === attempt ? Math.min(failed.delay * 2, 120000) : 30000
+        failedReads.set(key, { sig: attempt, retryAt: Date.now() + delay, delay })
+        orca.log('Plan read failed')
+      })
+      .finally(() => {
+        reading.delete(key)
+        void enqueue(async () => {
+          const latest = lookup(sessions, c)
+          if (!stopped && latest && (run.runEpoch !== epoch || parseTriggerSig(latest) !== sig))
+            scan(latest)
+        })
+      })
+  }
+  async function publish(
+    action?: Action,
+    sample?: Session[],
+    changes: {
+      light?: boolean
+      reply?: { key:string;sig:string;messages:Transcript['messages'];running:boolean;started:string }
+      peers?: Mirror[]
+      repoId?: string
+      writers?: Map<string, string>
+      discovered?: Environment[]
+    } = {}
+  ) {
+    const { peers, repoId, writers, discovered } = changes
     const now = Date.now()
     const next: State = JSON.parse(JSON.stringify(state))
-    if (peers && next.syncConfig) {
-      merge(next, peers)
-      next.syncConfig.hubRepoId = repoId
-    }
-    if (local)
-      for (const h of hosts) {
-        const configs = (next.environments ??= {})
-        if (configs[h.id]?.runtimeId !== h.runtimeId)
-          configs[h.id] = { enabled: false, runtimeId: h.runtimeId }
-      }
+    let nextHosts = hosts
+    let nextSessions = sessions
+    const moved: [string, string][] = []
     if (delivered.size) next.sent = [...delivered].slice(-500)
-    if (sample) syncReads(next, sample, snapshot?.sessions ?? [], now)
-    if (action && apply(next, action, sessions, now) === false) return snapshot
-    if (action?.kind === 'mirror' && action.mode === 'client' && next.syncConfig)
-      next.syncConfig.targetRuntimeId = hosts.find((h) => h.id === action.targetEnvId)?.runtimeId
-    if (action?.kind === 'environment') {
-      const h = hosts.find((h) => h.id === action.id)!
-      next.environments![action.id].runtimeId = h.runtimeId
-      if (!action.enabled) sessions = sessions.filter((c) => c.runtimeId !== h.runtimeId)
+    if (action && 'binding' in action) action = { ...action, binding: canonical(action.binding) }
+    if (action && 'edit' in action && action.edit.binding)
+      action = { ...action, edit: { ...action.edit, binding: canonical(action.edit.binding) } }
+    const rescan: Environment[] = []
+    if (local && reported && !next.knownLocalRuntimeIds?.includes(reported))
+      rememberLocal(next, reported)
+    if (local && (peers || discovered)) {
+      const before = nextHosts
+      const resolved = reconcileHosts(next, discovered ?? nextHosts, writers)
+      if (state.syncConfig?.mode === 'client' && next.syncConfig?.mode === 'off') {
+        generation++
+        syncStatus = ''
+      }
+      nextHosts = resolved.filter(
+        (h, i) =>
+          h.runtimeId !== local && resolved.findIndex((x) => x.runtimeId === h.runtimeId) === i
+      )
+      for (const h of nextHosts) {
+        const old = before.find((x) => x.id === h.id)
+        if (!old || old.runtimeId === h.runtimeId) continue
+        moved.push([old.runtimeId, h.runtimeId])
+        if (!discovered) rescan.push(h)
+      }
+      nextSessions = nextSessions
+        .map((c) => canonical(c, next))
+        .filter(
+          (c) =>
+            c.runtimeId === local ||
+            nextHosts.some((h) => h.runtimeId === c.runtimeId && next.environments?.[h.id]?.enabled)
+        )
+      if (peers || JSON.stringify(next.runtimeAliases) !== JSON.stringify(state.runtimeAliases))
+        merge(next, peers ?? [])
+      if (peers && next.syncConfig) next.syncConfig.hubRepoId = repoId
     }
-    // 保留计划、自由盯盘与忽略会话长回复的观测值，重启后沿用时间戳基线。
-    if (sessions.length || next.observations) {
+    if (sample) syncReads(next, sample, snapshot?.sessions ?? [], now)
+    if (action && apply(next, action, nextSessions, now) === false) return snapshot
+    // Publish exactly one outcome. New bindings survive failure, re-plans retain the old task.
+    let planSendFailed = false
+    if (action?.kind === 'create' || action?.kind === 'edit' || action?.kind === 'replan') {
+      const t = action.kind === 'create' ? next.tasks.at(-1) : next.tasks.find((x) => x.id === action.id)
+      const old = state.tasks.find((x) => x.id === t?.id)
+      if (t?.binding && !t.done && t.handshakeToken && t.handshakeToken !== old?.handshakeToken) {
+        try {
+          const tail = await readSession(route(t.binding), t.binding.chatId, true, 8)
+          const prior = tail.messages.reverse().find((m) => m.role === 'assistant')
+          if (prior) captureBaseline(t, prior.text, now)
+        } catch {
+          // An unavailable baseline leaves the stricter preview gate in place.
+          orca.log('Plan baseline read failed')
+        }
+        try {
+          await sendMessage(route(t.binding), t.binding.chatId, handshake(t, next.settings, now))
+          refreshBot(t.binding)
+        } catch {
+          orca.log('Plan request failed')
+          if (action.kind === 'replan') return { ...snapshot, planSendFailed: true }
+          delete t.handshakeToken
+          t.handshakeState = 'unsent'
+          planSendFailed = true
+        }
+      }
+    }
+    if (action?.kind === 'mirror' && action.mode === 'client' && next.syncConfig)
+      next.syncConfig.targetRuntimeId = nextHosts.find(
+        (h) => h.id === action.targetEnvId
+      )?.runtimeId
+    if (action?.kind === 'environment') {
+      const h = nextHosts.find((h) => h.id === action.id)!
+      next.environments![action.id].runtimeId = h.runtimeId
+      if (!action.enabled) nextSessions = nextSessions.filter((c) => c.runtimeId !== h.runtimeId)
+    }
+    // 仅保留任务与盯盘会话的长回复基线。
+    if (nextSessions.length || next.observations) {
       const bound = new Set(next.tasks.flatMap((t) => (t.binding ? [bindingKey(t.binding)] : [])))
       for (const w of next.watches ?? []) bound.add(bindingKey(w))
-      for (const key of Object.keys(next.dismissedAutoSignatures ?? {})) bound.add(key)
-      const seen = new Set(sessions.map(bindingKey))
-      const observations: NonNullable<State['observations']> = sessions
+      const seen = new Set(nextSessions.map(bindingKey))
+      const observations: NonNullable<State['observations']> = nextSessions
         .filter((c) => c.lastSaid.length >= 200 && bound.has(bindingKey(c)))
         .map(
           ({
@@ -244,11 +415,110 @@ export async function start(
       if (observations.length) next.observations = observations
       else delete next.observations
     }
-    const { notices, summary, urgent } = evaluate(next, sessions, now)
-    const edited = local && capture(next, now)
+    let planned = false
+    const reply = changes.reply
+    if (reply) {
+      const bound = next.tasks.filter(
+        (t) => !t.done && t.binding && bindingKey(t.binding) === reply.key
+      )
+      for (const t of bound) {
+        if (t.scheduleHlc && t.scheduleHlc > reply.started) continue
+        if (t.handshakeState === 'unsent') continue
+        if (!reply.running) {
+          delete t.bindingBaseline
+          t.lastParsedSig = reply.sig
+        }
+        const text = eligibleReply(t, reply.messages, now, bound.length === 1)
+        if (!text) continue
+        const plan = parsePlan(text, shortId(t), bound.length === 1, now)
+        if (!plan) continue
+        const statusOnly = !plan.checkpoints.length
+        if (statusOnly) plan.checkpoints = t.checkpoints ?? []
+        const digest = scheduleDigest(plan)
+        t.currentAssistantHash = fullMsgHash(text)
+        t.seenAssistantHashes = assistantHistory(...(t.seenAssistantHashes ?? []), t.currentAssistantHash)
+        if (t.scheduleDigest === digest && t.handshakeState !== 'waiting') continue
+        if (t.handshakeState === 'waiting') t.handshakeState = 'cleared'
+        if (!statusOnly) reconcileItems(plan.checkpoints, t, reply.started)
+        t.scheduleDigest = digest
+        Object.assign(t, plan, {
+          scheduleBindingKey: reply.key,
+          scheduleHlc: reply.started,
+          risk: undefined
+        })
+        if (t.targetSlot === 'agent_estimate') t.targetAt = plan.checkpoints.at(-1)?.endAt ?? null
+        planned = true
+      }
+    }
+    const visible = nextSessions.map((c) => {
+      if (!c.needs) return c
+      const decisionSig = hash(
+        JSON.stringify([
+          c.needs.key,
+          c.needs.text,
+          c.needs.items?.map((item) => [
+            item.eventId,
+            item.title,
+            item.gist,
+            item.text,
+            item.decisions
+          ])
+        ])
+      )
+      c.decisionSig = decisionSig
+      return next.dismissedDecisions?.[bindingKey(c)]?.dismissedDecisionSig === decisionSig
+        ? { ...c, needs: undefined }
+        : c
+    })
+    if (sample && !changes.light) for (const c of sample) if (!c.stale && !c.envOffline) observe(c)
+    const pendingReads = new Set<string>()
+    for (const t of next.tasks) {
+      if (!t.binding || t.done) continue
+      const key = bindingKey(t.binding)
+      const c = lookup(nextSessions, t.binding)
+      const run = runs.get(key)
+      if (!run || !c || c.stale || c.envOffline || (key !== reply?.key && needsRead(t, c, run)))
+        pendingReads.add(key)
+    }
+    const { notices, summary, urgent } = evaluate(next, visible, now, pendingReads)
+    const taskEdit =
+      planned ||
+      (!!action &&
+        [
+          'check',
+          'replan',
+          'create',
+          'edit',
+          'move',
+          'reorder',
+          'delete',
+          'toggle-pin',
+          'pin',
+          'unpin',
+          'plan',
+          'to-watch',
+          'dismiss'
+        ].includes(action.kind))
+    const edited = local && capture(next, now, taskEdit)
     if (JSON.stringify(next) !== JSON.stringify(state))
       await orca.storage.set('hub', JSON.parse(JSON.stringify(next)))
     state = next
+    hosts = nextHosts
+    sessions = nextSessions
+    if (peers || discovered) {
+      delivered.clear()
+      for (const receipt of next.sent ?? []) delivered.add(receipt)
+    }
+    for (const [previous, owner] of moved) {
+      const rows = cache.get(previous)
+      if (rows && next.runtimeAliases?.[previous] === owner)
+        cache.set(
+          owner,
+          rows.map((c) => canonical(c))
+        )
+      cache.delete(previous)
+    }
+    for (const h of rescan) void remote(h)
     if (edited && !peers) schedule()
     for (const notice of notices) {
       await orca.host.call('notifications.show', notice).catch(() => orca.log('通知发送失败'))
@@ -265,7 +535,10 @@ export async function start(
     snapshot = sanitizeJson({
       localRuntimeId: local,
       hosts: hosts.map((h) => ({
-        ...h,
+        id: h.id,
+        name: h.name,
+        runtimeId: h.runtimeId,
+        hostPlatform: h.hostPlatform,
         enabled: !!state.environments?.[h.id]?.enabled,
         offline: !!circuits.get(h.runtimeId)?.retryAt
       })),
@@ -275,7 +548,6 @@ export async function start(
       watches: state.watches,
       manualUnread: state.manualUnread,
       reads: state.reads,
-      dismissedAutoSignatures: state.dismissedAutoSignatures,
       sent: state.sent,
       tasks: state.tasks,
       follow: state.follow,
@@ -283,11 +555,12 @@ export async function start(
       summary,
       urgent,
       now,
-      sessions,
+      sessions: visible,
       degraded
     })
+    if (sample && !changes.light) for (const c of sample) scan(c)
     orca.panels.post('hub.changed', snapshot)
-    return snapshot
+    return planSendFailed ? { ...snapshot, planSendFailed } : snapshot
   }
 
   let flight: Promise<Snapshot> | undefined
@@ -325,7 +598,7 @@ export async function start(
           degraded = onlyBot
             ? [...new Set([...degraded.filter((b) => b !== onlyBot), ...result.degraded])]
             : result.degraded
-          return publish(undefined, result.sessions)
+          return publish(undefined, result.sessions, { light })
         })
       )
       .finally(() => {
@@ -351,7 +624,7 @@ export async function start(
     const client = scoped(raw, h.id)
     try {
       if (circuit.retryAt) {
-        if (await circuit.probe(client, id)) {
+        if (await circuit.probe(client, h.liveRuntimeId ?? id)) {
           if (enabled) pending.add(id)
           if (mirrorTarget(h)) void mirror()
           return
@@ -368,7 +641,6 @@ export async function start(
         sample = result.sessions
       }
       circuit.reset()
-      cache.set(id, sample)
     } catch {
       circuit.fail()
     } finally {
@@ -377,10 +649,11 @@ export async function start(
         await enqueue(() => {
           if (!hosts.some((x) => x.id === h.id && x.runtimeId === id) || stopped)
             return Promise.resolve(snapshot)
+          if (!circuit.failures) cache.set(id, sample)
           if (!state.environments?.[h.id]?.enabled) return publish()
           const rows = sample.map((c) => ({ ...c, envName: h.name, envOffline: !!circuit.retryAt }))
           sessions = [...sessions.filter((c) => c.runtimeId !== id), ...rows]
-          return publish(undefined, circuit.failures ? undefined : rows)
+          return publish(undefined, circuit.failures ? undefined : rows, { light })
         }).catch(() => {})
       if (pending.delete(id)) {
         const current = hosts.find((x) => x.runtimeId === id)
@@ -398,14 +671,9 @@ export async function start(
     try {
       const list = await discover(raw)
       if (stopped) return
-      await enqueue(() => {
-        hosts = list.filter(
-          (h, i) =>
-            h.runtimeId !== local && list.findIndex((x) => x.runtimeId === h.runtimeId) === i
-        )
-        sessions = sessions.filter((c) => isLocal(c) || hostFor(c))
-        return publish()
-      })
+      await enqueue(() => publish(undefined, undefined, {
+        discovered: list.map((h) => resolveHost(h, state))
+      }))
     } catch {
       orca.log('Environment list unavailable')
     } finally {
@@ -422,9 +690,12 @@ export async function start(
   }
   const ready = enqueue(() => publish())
   orca.panels.handle('hub.read', async (binding) => {
-    const c = lookup(sessions, binding)
-    if (!c || c.envOffline) return sanitizeJson({ messages: [] })
-    return sanitizeJson(await readSession(route(c), c.chatId).catch(() => ({ messages: [] })))
+    const target = await enqueue(async () => {
+      const c = lookup(sessions, canonical(binding))
+      if (c && !c.envOffline) return { run: route(c), id: c.chatId }
+    })
+    if (!target) return sanitizeJson({ messages: [] })
+    return sanitizeJson(await readSession(target.run, target.id).catch(() => ({ messages: [] })))
   })
   orca.panels.handle('hub.sync', async () => {
     if (fixture || flight || !sessions.some(isLocal)) return false
@@ -440,40 +711,68 @@ export async function start(
         : input
     return sanitizeJson(await act(action))
   })
-  const replying = new Set<string>()
+  const statusAt = new Map<string, number>()
+  const replying = new Set<{ session: Session; event?: string }>()
   async function act(action: Action): Promise<Snapshot> {
-    if (action.kind === 'reply-session') {
-      const c = lookup(sessions, action.binding)
-      const text = draftText(action.text)
-      if (!c || !text || replying.has(bindingKey(c))) throw Error('Reply unavailable')
-      replying.add(bindingKey(c))
+    if (action.kind === 'create' || action.kind === 'edit' || action.kind === 'replan')
+      return enqueue(() => publish(action))
+    if (action.kind === 'status' || action.kind === 'reply-session' || action.kind === 'decide') {
+      // Resolve old card keys and reserve the send under the same lock as mirror
+      // publication. Keep slow CLI operations outside the queue.
+      const event = action.kind === 'decide' ? action.eventId : undefined
+      const target = await enqueue(async () => {
+        const binding = canonical(action.binding)
+        const key = bindingKey(binding)
+        const busy = [...replying].some(
+          (r) => r.event === event && bindingKey(canonical(r.session)) === key
+        )
+        const c = lookup(sessions, binding)
+        if (action.kind === 'status' && (busy || Date.now() - (statusAt.get(key) ?? 0) < 2200))
+          return
+        let text: string
+        if (action.kind === 'decide') {
+          if (busy || delivered.has(JSON.stringify([key, event]))) return
+          const item = c?.needs?.items?.find((i) => i.eventId === event)
+          if (!item || !c || c.stale || c.envOffline) throw Error('Decision unavailable')
+          text = answer(item, action, state.settings?.language)
+        } else {
+          if (action.kind === 'status') {
+            const tasks = state.tasks.filter(
+              (t) =>
+                !t.done &&
+                t.binding &&
+                bindingKey(t.binding) === key &&
+                (!action.taskId || t.id === action.taskId)
+            )
+            if (action.taskId && !tasks.length) throw Error('Task unavailable')
+            text = statusText(tasks, state.settings)
+          } else text = draftText(action.text)
+          if (!c || !text || busy) throw Error('Reply unavailable')
+        }
+        const client = route(c)
+        const lock = { session: c, event }
+        replying.add(lock)
+        return { client, lock, text }
+      })
+      if (!target) return snapshot
+      const { client, lock, text } = target
       try {
-        await sendMessage(route(c), c.chatId, text)
-        const result = await act({ kind: 'read-session', binding: action.binding }).catch(() => {
-          orca.log('标为已读失败')
-          return snapshot
-        })
-        refreshBot(c)
+        await sendMessage(client, lock.session.chatId, text)
+        if (action.kind === 'status') statusAt.set(bindingKey(canonical(lock.session)), Date.now())
+        const result =
+          action.kind === 'decide'
+            ? await enqueue(() => {
+                delivered.add(JSON.stringify([bindingKey(canonical(lock.session)), event]))
+                return publish()
+              })
+            : await act({ kind: 'read-session', binding: action.binding }).catch(() => {
+                orca.log('标为已读失败')
+                return snapshot
+              })
+        refreshBot(lock.session)
         return result
       } finally {
-        replying.delete(bindingKey(c))
-      }
-    }
-    if (action.kind === 'decide') {
-      const c = lookup(sessions, action.binding)
-      const item = c?.needs?.items?.find((i) => i.eventId === action.eventId)
-      const key = JSON.stringify([bindingKey(action.binding), action.eventId])
-      if (delivered.has(key) || replying.has(key)) return snapshot
-      if (!item || !c || c.stale || c.envOffline) throw Error('Decision unavailable')
-      replying.add(key)
-      try {
-        await sendMessage(route(c), c.chatId, answer(item, action, state.settings?.language))
-        delivered.add(key)
-        const result = await enqueue(() => publish())
-        refreshBot(c)
-        return result
-      } finally {
-        replying.delete(key)
+        replying.delete(lock)
       }
     }
     if (action.kind === 'environment' || action.kind === 'mirror') {
@@ -507,7 +806,7 @@ export async function start(
 
     const target = await enqueue(async () => {
       const binding =
-        'binding' in action ? action.binding : state.tasks.find((t) => t.id === action.id)?.binding
+        'binding' in action ? canonical(action.binding) : state.tasks.find((t) => t.id === action.id)?.binding
       if (!binding) throw Error('没有绑定会话')
       route(binding)
       await publish(action)

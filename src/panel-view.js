@@ -34,10 +34,10 @@ export const RULE_NAMES = {
 }
 
 export const RULE_NOTES = {
-  P0: '拍板/未读即弹 · 超时催办',
-  P1: '待拍板与到期提醒',
-  P2: '目标与回看到期提醒',
-  P3: '静音免扰 · 仅回看到期'
+  P0: '拍板催办与排期风险',
+  P1: '待拍板与排期风险',
+  P2: '节点进度风险',
+  P3: '后台节点风险'
 }
 
 export function lookupSession(sessions, binding) {
@@ -117,7 +117,7 @@ export function parsePositiveMinutes(raw) {
   return n
 }
 
-export function computeTelemetry(snapshot) {
+export function computeTelemetry(snapshot, tracked = activeRows(snapshot)) {
   const tasks = snapshot?.tasks ?? []
   const sessions = snapshot?.sessions ?? []
   const now = snapshot?.now ?? Date.now()
@@ -138,8 +138,8 @@ export function computeTelemetry(snapshot) {
     if (t.bucket === 'today') todayCount++
     const c = lookupSession(sessions, t.binding)
     const fresh = (c && snapshot.manualUnread?.[bindingKey(c)]) || isTaskUnread(t, c)
-    const hasDue = [t.reminderAt, t.targetAt].some((at) => at != null && at <= now)
-    const hasScheduled = t.reminderAt != null || t.targetAt != null
+    const hasDue = !!t.risk
+    const hasScheduled = !!t.checkpoints?.length || t.targetAt != null
 
     if (t.priority === 'P0') {
       p0++
@@ -155,7 +155,7 @@ export function computeTelemetry(snapshot) {
   let liveNeeds = 0
   let liveRunning = 0
   const botSet = new Set()
-  for (const s of sessions) {
+  for (const { c: s } of tracked) {
     botSet.add(JSON.stringify([s.runtimeId, s.botName]))
     if (s.needs) liveNeeds++
     if (s.running) liveRunning++
@@ -171,7 +171,7 @@ export function computeTelemetry(snapshot) {
     overdue,
     todayCount,
     activeTaskCount,
-    sessionCount: sessions.length,
+    sessionCount: tracked.length,
     botCount: botSet.size,
     liveNeeds,
     liveRunning
@@ -196,8 +196,7 @@ export function groupTasks(tasks, mode = 'bucket', filters = {}, sessions = [], 
     const ranks = new Map(
       allActive.map((t) => {
         const c = t.binding && byKey.get(bindingKey(t.binding))
-        const urgent =
-          c?.needs || c?.permissionBlocked || (t.reminderAt != null && t.reminderAt <= now)
+        const urgent = c?.needs || c?.permissionBlocked || t.risk
         return [t, { urgent: urgent ? 1 : 0, activity: c?.lastActivityAt ?? 0 }]
       })
     )
@@ -281,11 +280,16 @@ export function cardState(s, c, task, pinned = !!task?.pinned) {
     ? []
     : (items || []).filter((item) => !s.sent?.includes(JSON.stringify([key, item.eventId])))
   const hasDecision = !task?.done && (items ? decisions.length > 0 : !!c?.needs)
-  const dueNow =
-    !task?.done && [task?.reminderAt, task?.targetAt].some((at) => at != null && at <= s.now)
-  const focusedUnread = fresh && (pinned || task?.priority === 'P0' || task?.priority === 'P1')
+  const dueNow = !task?.done && !!task?.risk
+  const focusedUnread =
+    !task?.planStatus &&
+    !c?.decisionSig &&
+    fresh &&
+    (pinned || task?.priority === 'P0' || task?.priority === 'P1')
   const interventionLevel = c?.envOffline
-    ? 'none'
+    ? dueNow
+      ? 'focus'
+      : 'none'
     : hasDecision || (!task?.done && c?.permissionBlocked)
       ? 'block'
       : focusedUnread || dueNow
@@ -325,11 +329,6 @@ export function activeRows(s) {
   }
   for (const t of s.tasks) if (!t.done && t.binding) add(t.binding, 'task', t, t.pinned)
   for (const w of s.watches || []) add(w, 'watch', undefined, w.pinned)
-  for (const c of sessions.values()) {
-    if (c.permissionBlocked) add(c, 'watch')
-    if (s.dismissedAutoSignatures?.[bindingKey(c)]) continue
-    if (c.needs || c.running || c.lastActivityAt >= s.now - 12 * 3600000) add(c, 'watch')
-  }
   return [...rows.values()].sort(
     (a, b) =>
       Number(!!b.c.permissionBlocked) - Number(!!a.c.permissionBlocked) ||

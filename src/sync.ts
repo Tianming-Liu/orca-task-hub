@@ -1,3 +1,4 @@
+import { assistantHistory, resetHandshake, saidHash, clockText, nextClock, scheduleDigest, mergeManual } from './schedule'
 import {
   DEFAULT_SETTINGS,
   initialState,
@@ -7,12 +8,13 @@ import {
   decodeKey,
   priorities,
   type State,
+  type Environment,
   type Binding,
   type Task
 } from './protocol'
 import type { Run } from './cli'
 // @ts-ignore Node APIs supplied by trusted-worker
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 // @ts-ignore Node APIs supplied by trusted-worker
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 // @ts-ignore Node APIs supplied by trusted-worker
@@ -30,7 +32,10 @@ import { join } from 'node:path'
 
 type Clock = [number, number, string]
 type Stamp = { hlc: Clock; deletedAt?: number }
+type TaskRow = Task & Stamp & { bindingHlc?: Clock }
 type Pref = {
+  dismissedDecisionSig?: string
+  dismissedDecisionHlc?: string
   state: 'watch' | 'ignore' | 'normal'
   pinned: boolean
   title?: string
@@ -39,11 +44,17 @@ type Pref = {
   ignoredAtActivityMs?: number
 }
 type Read = { readSignature?: string; manualUnread: boolean }
-type View = { rules: State['rules']; taskSort?: string; taskGroup?: string }
+type View = {
+  workStartHour?: number
+  workEndHour?: number
+  rules: State['rules']
+  taskSort?: string
+  taskGroup?: string
+}
 export type Mirror = {
   sessionPrefs: Record<string, Pref & Stamp>
   readState: Record<string, Read & Stamp>
-  tasksById: Record<string, (Task & Stamp) | { deletedAt: number; hlc: Clock; binding?: Binding }>
+  tasksById: Record<string, TaskRow | { deletedAt: number; hlc: Clock; binding?: Binding }>
   view: Record<string, View & Stamp>
 }
 const tables = ['sessionPrefs', 'readState', 'tasksById', 'view'] as const
@@ -93,9 +104,13 @@ function repairLocal(s: State, id: string) {
     for (const v of Object.values(map)) v.hlc = restamp(v.hlc)
   }
   for (const task of Object.values(m.tasksById)) {
+    if ('bindingHlc' in task && task.bindingHlc) task.bindingHlc = restamp(task.bindingHlc)
     if (task.binding?.runtimeId === 'local') {
       remapped = true
+      const oldKey=bindingKey(task.binding)
       task.binding.runtimeId = id
+      if ('id' in task && task.scheduleBindingKey === oldKey)
+        task.scheduleBindingKey = bindingKey(task.binding)
       task.hlc = [task.hlc[0], task.hlc[1] + 1, id]
     }
   }
@@ -128,6 +143,10 @@ function signature(value: unknown) {
     return false
   }
 }
+function validHours(a = 14, b = 22) {
+  return Number.isInteger(a) && Number.isInteger(b) && a >= 0 && a < b && b <= 24
+}
+const validHash = (h: unknown) => typeof h === 'string' && /^[a-f0-9]{16}$/.test(h)
 function validTask(t: Task) {
   return (
     typeof t.id === 'string' &&
@@ -136,6 +155,49 @@ function validTask(t: Task) {
     priorities.includes(t.priority) &&
     buckets.includes(t.bucket) &&
     Number.isFinite(t.order) &&
+    (t.handshakeAt == null || Number.isFinite(t.handshakeAt)) &&
+    (t.handshakeState == null || ['unsent', 'waiting', 'cleared'].includes(t.handshakeState)) &&
+    (t.preHandshakeFullCaptured == null || typeof t.preHandshakeFullCaptured === 'boolean') &&
+    (t.currentAssistantHash == null || validHash(t.currentAssistantHash)) &&
+    (t.seenAssistantHashes == null ||
+      (Array.isArray(t.seenAssistantHashes) && t.seenAssistantHashes.length <= 8 &&
+        t.seenAssistantHashes.every(validHash))) &&
+    [t.handshakeToken, t.preHandshakeDigest, t.preHandshakeSaidHash].every(
+      (x) => x == null || (typeof x === 'string' && x.length <= 64)
+    ) &&
+    [t.targetSlot, t.riskText, t.scheduleHlc, t.scheduleBindingKey, t.scheduleDigest].every(
+      (x) => x == null || typeof x === 'string'
+    ) &&
+    (t.planStatus == null || ['pending', 'on_track', 'at_risk'].includes(t.planStatus)) &&
+    (t.checkpoints == null ||
+      (Array.isArray(t.checkpoints) &&
+        t.checkpoints.length <= 8 &&
+        t.checkpoints.every(
+          (c) =>
+            c &&
+            typeof c.id === 'string' &&
+            typeof c.label === 'string' &&
+            Number.isFinite(c.startAt) &&
+            Number.isFinite(c.endAt) &&
+            c.endAt > c.startAt &&
+            c.endAt - c.startAt <= 180000000 &&
+            (c.auto == null || typeof c.auto === 'boolean') &&
+            Array.isArray(c.items) &&
+            c.items.length <= 6 &&
+            c.items.every(
+              (i) =>
+                i &&
+                typeof i.id === 'string' &&
+                typeof i.text === 'string' &&
+                Array.from(i.text).length <= 80 &&
+                typeof i.done === 'boolean' &&
+                (i.agentDone == null || typeof i.agentDone === 'boolean') &&
+                (i.agentHlc == null || typeof i.agentHlc === 'string') &&
+                (i.manualDone == null || typeof i.manualDone === 'boolean') &&
+                (i.manualBaseDigest == null || typeof i.manualBaseDigest === 'string') &&
+                (i.manualHlc == null || typeof i.manualHlc === 'string')
+            )
+        ))) &&
     [t.alias, t.notes, t.lastReadSignature].every((v) => v == null || typeof v === 'string') &&
     [t.targetAt, t.reminderAt].every((v) => v == null || Number.isFinite(v))
   )
@@ -169,10 +231,20 @@ function cleanMirror(input: unknown, local: boolean) {
             (v.binding != null && !validBinding(v.binding, local))
           )
             throw Error()
-          m.tasksById[key] = { ...sharedTask(v as Task), hlc: v.hlc }
+          const { bindingHlc, hlc, ...task } = v
+          m.tasksById[key] = {
+            ...sharedTask(task as Task),
+            ...(validClock(bindingHlc, local) ? { bindingHlc } : {}),
+            hlc
+          }
           continue
         } else if (table === 'view') {
-          if (key !== 'shared' || !priorities.every((p) => validRule(v.rules?.[p]))) throw Error()
+          if (
+            !validHours(v.workStartHour, v.workEndHour) ||
+            key !== 'shared' ||
+            !priorities.every((p) => validRule(v.rules?.[p]))
+          )
+            throw Error()
         } else {
           if (!validKey(key, local)) throw Error()
           if (v.dismissedAutoSig != null && !signature(v.dismissedAutoSig)) throw Error()
@@ -184,8 +256,24 @@ function cleanMirror(input: unknown, local: boolean) {
               (v.ignoredAtActivityMs != null && !Number.isFinite(v.ignoredAtActivityMs))
             )
               throw Error()
+            if (
+              v.dismissedDecisionSig != null &&
+              (typeof v.dismissedDecisionSig !== 'string' ||
+                typeof v.dismissedDecisionHlc !== 'string')
+            )
+              throw Error()
             if (v.state === 'normal') {
-              m.sessionPrefs[key] = { state: 'normal', pinned: false, hlc: v.hlc }
+              m.sessionPrefs[key] = {
+                state: 'normal',
+                pinned: false,
+                hlc: v.hlc,
+                ...(v.dismissedDecisionSig
+                  ? {
+                      dismissedDecisionSig: v.dismissedDecisionSig,
+                      dismissedDecisionHlc: v.dismissedDecisionHlc
+                    }
+                  : {})
+              }
               continue
             }
           } else if (
@@ -209,8 +297,15 @@ export function cleanState(input: State): State {
   if (!record(input)) return initialState()
   const s = copy(input)
   const defaults = initialState()
+  if (s.settings && !validHours(s.settings.workStartHour, s.settings.workEndHour)) {
+    s.settings = { ...s.settings, workStartHour: 14, workEndHour: 22 }
+  }
   if (!record(s.rules)) s.rules = defaults.rules
   if (s.environments && !record(s.environments)) delete s.environments
+  if (s.knownWriterIds && !Array.isArray(s.knownWriterIds)) delete s.knownWriterIds
+  if (!record(s.runtimeAliases)) delete s.runtimeAliases
+  else for (const [live, owner] of Object.entries(s.runtimeAliases))
+    if (!validId(live) || !validId(owner) || live === s.localRuntimeId) delete s.runtimeAliases[live]
   if (
     s.syncConfig &&
     (!record(s.syncConfig) || !['off', 'client', 'hub'].includes(s.syncConfig.mode))
@@ -221,6 +316,15 @@ export function cleanState(input: State): State {
   if (!Array.isArray(s.tasks)) s.tasks = []
   s.tasks = s.tasks.filter((t) => record(t) && validTask(t))
   for (const t of s.tasks) {
+    // Older local snapshots kept a raw preview. Never publish that text to peers.
+    const legacy = t as Task & { handshakeCleared?: boolean; preHandshakeLastSaid?: string }
+    if (typeof legacy.preHandshakeLastSaid === 'string') {
+      t.preHandshakeSaidHash = saidHash(legacy.preHandshakeLastSaid)
+      t.handshakeState ??= legacy.handshakeCleared ? 'cleared' : 'waiting'
+      t.preHandshakeDigest = t.preHandshakeDigest?.slice(0, 24) ?? 'none'
+    }
+    delete legacy.handshakeCleared
+    delete legacy.preHandshakeLastSaid
     if (!validBinding(t.binding, true)) delete t.binding
     if (!signature(t.lastNotifiedSignature)) delete t.lastNotifiedSignature
     if (!record(t.notifiedDue)) delete t.notifiedDue
@@ -237,6 +341,7 @@ export function cleanState(input: State): State {
     'manualUnreadAt',
     'ignoredAtActivityMs',
     'dismissedAutoSignatures',
+    'dismissedDecisions',
     'unreadWhileActive'
   ] as const) {
     const map = s[name]
@@ -247,6 +352,10 @@ export function cleanState(input: State): State {
     for (const [k, v] of Object.entries(map)) {
       if (
         !validKey(k, true) ||
+        (name === 'dismissedDecisions' &&
+          (!record(v) ||
+            typeof v.dismissedDecisionSig !== 'string' ||
+            typeof v.dismissedDecisionHlc !== 'string')) ||
         (name === 'dismissedAutoSignatures' && !signature(v)) ||
         (name === 'reads' && typeof v !== 'string') ||
         (name === 'manualUnread' && v !== true) ||
@@ -263,6 +372,17 @@ export function cleanState(input: State): State {
   if (!validClock(s.seenClock, true)) delete s.seenClock
   if (s.mirror) s.mirror = cleanMirror(s.mirror, true)
   return s
+}
+
+// Keep the first real writer ID as the permanent host namespace, including v2 slots.
+// Process UUIDs are only for discovery and liveness probes.
+export function resume(original: State, reported?: string) {
+  const writer = validId(original.localRuntimeId) ? original.localRuntimeId : reported
+  if (!validId(writer)) throw Error('Local runtime unavailable. Restart Task Hub.')
+  const state = migrate(original, writer)
+  if (!validId(state.machineId)) state.machineId = randomUUID()
+  rememberLocal(state, reported)
+  return state
 }
 
 export function migrate(original: State, id: string): State {
@@ -288,6 +408,7 @@ export function migrate(original: State, id: string): State {
     'manualUnreadAt',
     'ignoredAtActivityMs',
     'dismissedAutoSignatures',
+    'dismissedDecisions',
     'unreadWhileActive'
   ] as const) {
     if (s[name])
@@ -301,6 +422,7 @@ export function migrate(original: State, id: string): State {
     ...s.tasks.map((t) => t.binding)
   ])
     if (b && (!b.runtimeId || b.runtimeId === previous || b.runtimeId === 'local')) b.runtimeId = id
+  for (const t of s.tasks) if (t.scheduleBindingKey) t.scheduleBindingKey = key(t.scheduleBindingKey)
   if (s.hostStates)
     s.hostStates = Object.fromEntries(
       Object.entries(s.hostStates).map(([k, v]) => {
@@ -313,15 +435,7 @@ export function migrate(original: State, id: string): State {
         }
       })
     )
-  s.authNotified = s.authNotified?.map(key)
-  s.sent = s.sent?.map((entry) => {
-    try {
-      const [k, event] = JSON.parse(entry)
-      return JSON.stringify([key(k), event])
-    } catch {
-      return entry
-    }
-  })
+  remapReceipts(s, key)
   s.settings = { ...DEFAULT_SETTINGS, ...s.settings }
   s.localRuntimeId = id
   for (const k of Object.keys(s.dismissedAutoSignatures ?? {})) {
@@ -361,22 +475,19 @@ function sharedTask(t: Task) {
     lastEscalatedAt,
     pendingKey,
     pendingSince,
+    risk,
+    bindingBaseline,
+    lastParsedSig,
+    notifiedRiskSig,
     notifiedDue,
     ...fields
   } = t
   return fields
 }
-export function capture(s: State, now: number) {
+export function capture(s: State, now: number, captureTasks = true) {
   if (!validId(s.localRuntimeId)) return false
   const m = (s.mirror ??= empty())
-  let clock: Clock = [now, 0, s.localRuntimeId]
-  const seen = s.seenClock
-  if (seen && seen[0] >= now) clock = [seen[0], seen[1] + 1, s.localRuntimeId]
-  for (const table of tables)
-    for (const { hlc } of Object.values(m[table])) {
-      if (hlc[0] >= clock[0] && (hlc[0] > clock[0] || hlc[1] >= clock[1]))
-        clock = [hlc[0], hlc[1] + 1, s.localRuntimeId]
-    }
+  const clock = nextClock(s, now)
   let changed = false
   function update<T extends object>(map: Record<string, Stamp>, k: string, value: T) {
     if (!safe(k)) return
@@ -391,6 +502,7 @@ export function capture(s: State, now: number) {
   for (const k of new Set([
     ...watches.keys(),
     ...Object.keys(s.dismissedAutoSignatures ?? {}),
+    ...Object.keys(s.dismissedDecisions ?? {}),
     ...Object.keys(m.sessionPrefs)
   ])) {
     const w = watches.get(k)
@@ -398,6 +510,7 @@ export function capture(s: State, now: number) {
     update<Pref>(m.sessionPrefs, k, {
       state,
       pinned: !!w?.pinned,
+      ...s.dismissedDecisions?.[k],
       ...(w ? { title: w.title, auto: w.auto } : {}),
       ...(state === 'ignore'
         ? {
@@ -415,7 +528,29 @@ export function capture(s: State, now: number) {
       manualUnread: !!s.manualUnread?.[k]
     })
   }
-  for (const t of s.tasks) update<Task>(m.tasksById, t.id, sharedTask(t))
+  if (captureTasks) {
+    for (const t of s.tasks) {
+      const old = m.tasksById[t.id]
+      if (t.planStatus === 'on_track' || t.planStatus === 'at_risk')
+        t.scheduleDigest = scheduleDigest(t)
+      const row = sharedTask(t)
+      if (row.binding && row.scheduleHlc && !row.scheduleBindingKey)
+        row.scheduleBindingKey = bindingKey(row.binding)
+      let bindingHlc = clock
+      if (old && 'id' in old) {
+        // Chat titles and read receipts are observations, never task edits.
+        if (row.source === 'bot-session' && old.source === row.source) row.title = old.title
+        if ((row.binding && bindingKey(row.binding)) === (old.binding && bindingKey(old.binding))) {
+          row.lastReadSignature = old.lastReadSignature
+          bindingHlc = old.bindingHlc ?? old.hlc
+        }
+        // Older snapshots lack bindingHlc. Upgrade only on the next explicit edit.
+        const { hlc, bindingHlc: previous, ...fields } = old
+        if (JSON.stringify(fields) === JSON.stringify(row)) continue
+      }
+      update(m.tasksById, t.id, { ...row, bindingHlc })
+    }
+  }
   // Only an explicit local removal creates a tombstone. An absent row is not a delete.
   for (const key of s.removedTasks ?? []) {
     if (!safe(key)) continue
@@ -425,10 +560,156 @@ export function capture(s: State, now: number) {
   delete s.removedTasks
   update<View>(m.view, 'shared', {
     rules: s.rules,
+    workStartHour: s.settings?.workStartHour,
+    workEndHour: s.settings?.workEndHour,
     taskSort: s.settings?.taskSort,
     taskGroup: s.settings?.taskGroup
   })
   return changed
+}
+
+// A new client may have watched a live UUID before seeing its first writer snapshot.
+// Normalize both local and late peer records without creating a newer HLC edit.
+function normalizeHosts(m: Mirror, aliases: Record<string, string>) {
+  for (const rows of [m.sessionPrefs, m.readState] as Record<string, Stamp>[]) {
+    for (const [key, value] of Object.entries(rows)) {
+      const b = decodeKey(key)
+      const owner = b.runtimeId && aliases[b.runtimeId]
+      if (!validId(owner) || owner === b.runtimeId) continue
+      const next = bindingKey({ ...b, runtimeId: owner })
+      // The canonical row wins equal clocks regardless of slot traversal order.
+      if (!rows[next] || compare(value.hlc, rows[next].hlc) > 0) rows[next] = value
+      delete rows[key]
+    }
+  }
+  for (const t of Object.values(m.tasksById)) {
+    const owner = t.binding?.runtimeId && aliases[t.binding.runtimeId]
+    if (t.binding && validId(owner)) t.binding.runtimeId = owner
+  }
+}
+
+function remapReceipts(s: State, key: (value: string) => string) {
+  if (s.authNotified) s.authNotified = [...new Set(s.authNotified.map(key))]
+  if (!s.sent) return
+  const receipts = s.sent.map((entry) => {
+    try {
+      const [session, event] = JSON.parse(entry)
+      return JSON.stringify([key(session), event])
+    } catch {
+      return entry
+    }
+  })
+  s.sent = [...new Set(receipts)]
+}
+
+function normalizedKey(b: Binding | undefined, aliases?: Record<string, string>) {
+  if (!b) return
+  const owner = b.runtimeId && aliases?.[b.runtimeId]
+  return bindingKey(owner ? { ...b, runtimeId: owner } : b)
+}
+function validateSchedule(row: TaskRow, aliases?: Record<string, string>) {
+  const key = normalizedKey(row.binding, aliases)
+  let planned = key
+  if (row.scheduleBindingKey) {
+    try {
+      planned = normalizedKey(decodeKey(row.scheduleBindingKey), aliases)
+    } catch {
+      planned = undefined
+    }
+  }
+  if (
+    !key ||
+    key !== planned ||
+    (row.bindingHlc && row.scheduleHlc && clockText(row.bindingHlc) > row.scheduleHlc)
+  ) {
+    delete row.checkpoints
+    delete row.planStatus
+    delete row.riskText
+    delete row.scheduleBindingKey
+    resetHandshake(row)
+    delete row.handshakeAt
+    delete row.scheduleDigest
+    delete row.scheduleHlc
+    if (row.targetSlot === 'agent_estimate') row.targetAt = null
+  } else if (row.scheduleHlc) row.scheduleBindingKey = key
+}
+// Resolve the binding independently so a concurrent notes edit cannot undo an unlink.
+function mergeTask(a: TaskRow, b: TaskRow, aliases?: Record<string, string>) {
+  const stamp = compare(a.hlc, b.hlc)
+  const oldOwner = a.binding?.runtimeId
+  const canonicalPeer =
+    oldOwner && aliases?.[oldOwner] && b.binding?.runtimeId === aliases[oldOwner]
+  const winner = stamp > 0 || (stamp === 0 && !canonicalPeer) ? a : b
+  const order = compare(a.bindingHlc ?? a.hlc, b.bindingHlc ?? b.hlc)
+  const link = order === 0 ? winner : order > 0 ? a : b
+  const result = copy(winner)
+  const sameLink = normalizedKey(a.binding, aliases) === normalizedKey(b.binding, aliases)
+  // A peer still reading the previous delegation cannot supersede a newer request.
+  const requestOrder = (a.handshakeAt ?? 0) - (b.handshakeAt ?? 0)
+  let plan = winner
+  if (!sameLink) plan = link
+  else if (requestOrder) plan = requestOrder > 0 ? a : b
+  else if (a.scheduleHlc !== b.scheduleHlc)
+    plan = (a.scheduleHlc ?? '') > (b.scheduleHlc ?? '') ? a : b
+  if (result.done) {
+    resetHandshake(result)
+    delete result.handshakeAt
+    delete result.scheduleDigest
+    delete result.checkpoints
+    delete result.riskText
+    delete result.planStatus
+  } else if (plan.scheduleHlc) {
+    resetHandshake(result)
+    if (plan.handshakeToken) result.handshakeToken = plan.handshakeToken
+    if (plan.handshakeState) result.handshakeState = plan.handshakeState
+    if (plan.preHandshakeDigest) result.preHandshakeDigest = plan.preHandshakeDigest
+    if (plan.preHandshakeSaidHash) result.preHandshakeSaidHash = plan.preHandshakeSaidHash
+    result.scheduleHlc = plan.scheduleHlc
+    if (plan.handshakeAt != null) result.handshakeAt = plan.handshakeAt
+    else delete result.handshakeAt
+    if (plan.scheduleDigest) result.scheduleDigest = plan.scheduleDigest
+    else delete result.scheduleDigest
+    if (plan.scheduleBindingKey) result.scheduleBindingKey = plan.scheduleBindingKey
+    if (plan.checkpoints) result.checkpoints = copy(plan.checkpoints)
+    else delete result.checkpoints
+    if (plan.riskText) result.riskText = plan.riskText
+    else delete result.riskText
+    if (plan.planStatus) result.planStatus = plan.planStatus
+    else delete result.planStatus
+    if (result.targetSlot === 'agent_estimate') result.targetAt = plan.targetAt
+    const other = plan === a ? b : a
+    if (plan.preHandshakeFullCaptured != null)
+      result.preHandshakeFullCaptured = plan.preHandshakeFullCaptured
+    if (plan.currentAssistantHash) result.currentAssistantHash = plan.currentAssistantHash
+    const history = assistantHistory(
+      ...(sameLink ? other.seenAssistantHashes ?? [] : []),
+      ...(plan.seenAssistantHashes ?? []),
+      ...(plan.currentAssistantHash ? [plan.currentAssistantHash] : [])
+    )
+    if (history.length) result.seenAssistantHashes = history
+    const digest = plan.scheduleDigest ?? scheduleDigest(plan)
+    const sameContent = digest === (other.scheduleDigest ?? scheduleDigest(other))
+    const items = new Map(
+      (sameLink ? other.checkpoints : [])?.flatMap((c) => c.items.map((i) => [i.id, i] as const))
+    )
+    for (const cp of result.checkpoints ?? [])
+      for (const item of cp.items) {
+        const peer = items.get(item.id)
+        if (peer) mergeManual(item, peer, plan.scheduleHlc, sameContent)
+      }
+  }
+  if (winner !== link) {
+    result.bindingHlc = link.bindingHlc ?? link.hlc
+    result.binding = copy(link).binding
+    result.lastReadSignature = link.lastReadSignature
+    result.pinned = link.pinned
+    if (!link.binding && result.source === 'bot-session') {
+      result.source = 'manual'
+      result.title = result.alias || result.title
+      delete result.alias
+    }
+  }
+  return result
 }
 
 export function merge(s: State, others: Mirror[]) {
@@ -437,34 +718,103 @@ export function merge(s: State, others: Mirror[]) {
     const map: Record<string, Stamp> = m[table]
     for (const other of others) {
       for (const [key, v] of Object.entries(other[table])) {
-        if (!own(map, key) || compare(v.hlc, map[key].hlc) > 0) map[key] = copy(v)
+        if (
+          table === 'tasksById' &&
+          own(map, key) &&
+          map[key].deletedAt == null &&
+          v.deletedAt == null
+        )
+          m.tasksById[key] = mergeTask(map[key] as TaskRow, v as TaskRow, s.runtimeAliases)
+        else if (table === 'sessionPrefs' && own(map, key)) {
+          const local = m.sessionPrefs[key],
+            peer = other.sessionPrefs[key]
+          const row = compare(peer.hlc, local.hlc) > 0 ? copy(peer) : local
+          const choice =
+            (peer.dismissedDecisionHlc ?? '') > (local.dismissedDecisionHlc ?? '') ? peer : local
+          if (choice.dismissedDecisionSig)
+            Object.assign(row, {
+              dismissedDecisionSig: choice.dismissedDecisionSig,
+              dismissedDecisionHlc: choice.dismissedDecisionHlc
+            })
+          m.sessionPrefs[key] = row
+        } else if (!own(map, key) || compare(v.hlc, map[key].hlc) > 0) map[key] = copy(v)
       }
     }
     // A missing key never acknowledges a deletion, even in our own last saved slot.
     for (const v of Object.values(map))
       if (!s.seenClock || compare(v.hlc, s.seenClock) > 0) s.seenClock = v.hlc
   }
+  if (s.runtimeAliases) {
+    normalizeHosts(m, s.runtimeAliases)
+    remapReceipts(s, (value) => {
+      try {
+        const b = decodeKey(value)
+        const owner = b.runtimeId && s.runtimeAliases?.[b.runtimeId]
+        return owner ? bindingKey({ ...b, runtimeId: owner }) : value
+      } catch {
+        return value
+      }
+    })
+  }
+  // Ignore may also arrive from a peer that had not yet seen this task.
+  // An explicit rebind writes a later link clock and is therefore allowed.
+  for (const row of Object.values(m.tasksById)) {
+    if (!('id' in row) || !row.binding || row.done) continue
+    const pref = m.sessionPrefs[bindingKey(row.binding)]
+    if (!pref || pref.state !== 'ignore' || compare(pref.hlc, row.bindingHlc ?? row.hlc) <= 0) continue
+    if (row.source === 'bot-session') {
+      row.source = 'manual'
+      row.title = row.alias || row.title
+      delete row.alias
+    }
+    delete row.binding
+    delete row.checkpoints
+    delete row.planStatus
+    delete row.riskText
+    delete row.pinned
+    row.lastReadSignature = ''
+    row.bindingHlc = pref.hlc
+  }
+  for (const row of Object.values(m.tasksById))
+    if ('id' in row) validateSchedule(row, s.runtimeAliases)
   const local = new Map(s.tasks.map((t) => [t.id, t]))
   s.tasks = Object.values(m.tasksById)
-    .filter((t): t is Task & Stamp => t.deletedAt == null)
-    .map(({ hlc, ...t }) => {
+    .filter((t): t is TaskRow => t.deletedAt == null)
+    .map(({ hlc, bindingHlc, ...t }) => {
+      const read = t.binding && m.readState[bindingKey(t.binding)]
+      if (read?.readSignature != null && compare(read.hlc, bindingHlc ?? hlc) > 0)
+        t.lastReadSignature = read.readSignature
       const old = local.get(t.id)
-      if (!old) return t
+      if (
+        !old ||
+        normalizedKey(old.binding, s.runtimeAliases) !==
+          normalizedKey(t.binding, s.runtimeAliases) ||
+        (!t.scheduleHlc && old.scheduleHlc)
+      )
+        return t
       const {
         lastNotifiedSignature,
         lastNotifiedAt,
         lastEscalatedAt,
         pendingKey,
         pendingSince,
+        bindingBaseline,
+        lastParsedSig,
+        notifiedRiskSig,
+        risk,
         notifiedDue
       } = old
       return copy({
         ...t,
+        ...(old.handshakeAt === t.handshakeAt && old.handshakeToken === t.handshakeToken
+          ? { bindingBaseline, lastParsedSig } : {}),
         lastNotifiedSignature,
         lastNotifiedAt,
         lastEscalatedAt,
         pendingKey,
         pendingSince,
+        notifiedRiskSig,
+        risk,
         notifiedDue
       })
     })
@@ -472,6 +822,13 @@ export function merge(s: State, others: Mirror[]) {
   s.watches = []
   s.reads = {}
   s.manualUnread = {}
+  s.dismissedDecisions = {}
+  for (const [k, p] of Object.entries(m.sessionPrefs))
+    if (p.dismissedDecisionSig && p.dismissedDecisionHlc)
+      s.dismissedDecisions[k] = {
+        dismissedDecisionSig: p.dismissedDecisionSig,
+        dismissedDecisionHlc: p.dismissedDecisionHlc
+      }
   s.dismissedAutoSignatures = {}
   s.ignoredAtActivityMs = {}
   for (const [k, p] of Object.entries(m.sessionPrefs).sort(([a], [b]) => (a < b ? -1 : 1)))
@@ -499,6 +856,8 @@ export function merge(s: State, others: Mirror[]) {
     s.rules = copy(v.rules)
     s.settings = {
       language: s.settings?.language ?? 'en',
+      workStartHour: v.workStartHour ?? 14,
+      workEndHour: v.workEndHour ?? 22,
       taskSort: v.taskSort === 'manual' ? 'manual' : 'smart',
       taskGroup: v.taskGroup === 'priority' ? 'priority' : 'schedule'
     }
@@ -506,24 +865,73 @@ export function merge(s: State, others: Mirror[]) {
 }
 
 const digest = (data: string) => createHash('sha256').update(data).digest('hex')
-export function encode(m: Mirror, writer: string) {
+type Retirements = Record<string, { target: string; checksum: string }>
+
+// A retirement is valid only alongside a durable copy of every legacy row, or
+// a newer edit/tombstone for it. The original tree remains available for recovery.
+function coversLegacy(merged: Mirror, legacy: Mirror, writers: Map<string, string>) {
+  for (const table of tables) {
+    for (const [key, row] of Object.entries(legacy[table])) {
+      let current = key
+      if (table === 'sessionPrefs' || table === 'readState') {
+        const b = decodeKey(key)
+        const owner = b.runtimeId && writers.get(b.runtimeId)
+        if (owner) current = bindingKey({ ...b, runtimeId: owner })
+      }
+      const saved = merged[table][current]
+      if (!saved || compare(saved.hlc, row.hlc) < 0) return false
+    }
+  }
+  return true
+}
+
+type SlotMetadata = {
+  machineId?: string
+  verifiedHistories?: string[][]
+  retiredSlots?: Retirements
+}
+
+export function encode(
+  m: Mirror, writer: string, liveRuntimeId?: string, knownRuntimeIds?: string[],
+  pairedHistories?: string[][], metadata: SlotMetadata = {}
+) {
   slotName(writer)
-  const body = JSON.stringify(m)
+  const body = JSON.stringify({ ...m, liveRuntimeId, knownRuntimeIds, pairedHistories, ...metadata })
   if (Buffer.byteLength(body) > 2097152) throw Error('128 KB')
   const data = deflateRawSync(body).toString('base64')
-  const json = JSON.stringify({ schema: 2, writer, data, checksum: digest(writer + data) })
+  const json = JSON.stringify({
+    schema: 2, writer, machineId: metadata.machineId, data, checksum: digest(writer + data)
+  })
   if (Buffer.byteLength(json) >= snapshotLimit) throw Error('128 KB')
   return json
 }
-export function decode(json: string, slot: string): Mirror | undefined {
+export function decode(
+  json: string, slot: string, writers?: Map<string, string>, histories?: string[][],
+  metadata?: SlotMetadata
+): Mirror | undefined {
   try {
     if (!json || json.length >= snapshotLimit) return
-    const { schema, writer, data, checksum } = JSON.parse(json)
+    const { schema, writer, machineId, data, checksum } = JSON.parse(json)
     if (schema !== 2 || slot !== slotName(writer) || checksum !== digest(writer + data)) return
     const m = JSON.parse(
       inflateRawSync(Buffer.from(data, 'base64'), { maxOutputLength: 2097152 }).toString()
     )
-    return cleanMirror(m, false)
+    if (machineId !== m.machineId || (machineId != null && !validId(machineId))) return
+    const dataMirror = cleanMirror(m, false)
+    if (metadata && dataMirror && machineId) {
+      metadata.machineId = machineId
+      if (record(m.retiredSlots)) metadata.retiredSlots = m.retiredSlots
+      if (Array.isArray(m.verifiedHistories))
+        metadata.verifiedHistories = m.verifiedHistories.slice(0, 64).filter((group: unknown) =>
+          Array.isArray(group) && group.length >= 2 && group.length <= 64 && group.every(validId))
+    }
+    if (dataMirror && writers)
+      for (const id of historyIds(m.knownRuntimeIds, m.liveRuntimeId)) writers.set(id, writer)
+    if (dataMirror && histories && Array.isArray(m.pairedHistories))
+      for (const group of m.pairedHistories.slice(0, 64))
+        if (Array.isArray(group) && group.length >= 2 && group.length <= 64 && group.every(validId))
+          histories.push(group)
+    return dataMirror
   } catch {
     return
   }
@@ -638,8 +1046,8 @@ export async function confirmSlot(run: Run, writer: string) {
   }
 }
 
-export async function slots(run: Run, writer: string, hub: boolean, expected?: string) {
-  const name = slotName(writer)
+export async function slots(run: Run, writer: string, hub: boolean, expected?: string, identity?: State) {
+  slotName(writer)
   const repos = (await run(['repo', 'list', '--json'])).repos as Repo[]
   const candidates = repos.filter((r) =>
     hub
@@ -664,7 +1072,13 @@ export async function slots(run: Run, writer: string, hub: boolean, expected?: s
       ])
   }
   if (!project || (expected && project.id !== expected)) throw Error('Hub unavailable')
-  const list = await run(['worktree', 'list', '--repo', 'id:' + project.id, '--json'])
+  return readSlots(run, writer, hub, project.id, identity)
+}
+
+// Separate provisioning from snapshot I/O so migrations can run entirely in memory.
+export async function readSlots(run: Run, writer: string, hub: boolean, repoId: string, identity?: State) {
+  const name = slotName(writer)
+  const list = await run(['worktree', 'list', '--repo', 'id:' + repoId, '--json'])
   if (list.truncated) throw Error('Incomplete hub')
   const trees = list.worktrees as Tree[]
   const main = trees.find((t) => t.isMainWorktree)
@@ -672,6 +1086,14 @@ export async function slots(run: Run, writer: string, hub: boolean, expected?: s
   if (hub && !main.comment) await write(run, main, registration([]))
   const queue = requests(main.comment)
   const peers: Mirror[] = []
+  const snapshots = new Map<string, { data: Mirror; checksum: string; meta: SlotMetadata }>()
+  const machines = new Map<string, string>()
+  const verified: string[][] = []
+  if (validId(identity?.machineId)) machines.set(writer, identity.machineId)
+  if (identity) verified.push(...installationHistories(identity.environments))
+  const owners = new Set([writer])
+  const histories: string[][] = []
+  const claims = new Map<string, Set<string>>()
   let ownSlot: Tree | undefined
   const indexed = new Set<string>()
   for (const tree of trees) {
@@ -680,31 +1102,165 @@ export async function slots(run: Run, writer: string, hub: boolean, expected?: s
     indexed.add(branch)
     const pending = pendingWriter(tree.comment, branch)
     if (pending) {
+      owners.add(pending)
       if (pending === writer) ownSlot = tree
       continue
     }
-    const data = decode(tree.comment, branch)
+    const direct = new Map<string, string>()
+    const meta: SlotMetadata = {}
+    const data = decode(tree.comment, branch, direct, histories, meta)
     if (data) {
-      // Earlier hubs used a fully empty encoded mirror to reserve a slot.
-      if (tables.some((table) => Object.keys(data[table]).length)) peers.push(data)
+      const { writer: owner, checksum } = JSON.parse(tree.comment)
+      if (meta.machineId) {
+        if (machines.has(owner) && machines.get(owner) !== meta.machineId) throw Error('Slot conflict')
+        machines.set(owner, meta.machineId)
+        verified.push(...(meta.verifiedHistories ?? []))
+        verified.push([...direct.keys(), owner])
+      }
+      snapshots.set(owner, { data, checksum, meta })
+      owners.add(owner)
+      if (branch === name && owner === writer) ownSlot = tree
+      for (const [id, owner] of direct) {
+        if (!claims.has(id)) claims.set(id, new Set())
+        claims.get(id)!.add(owner)
+      }
     }
-    if (branch === name && data && JSON.parse(tree.comment).writer === writer) ownSlot = tree
+  }
+  // Resolve evidence only after enumerating every independent slot. A peer can
+  // identify an orphan, but cannot redirect a writer or override its own history.
+  const writers = new Map<string, string>()
+  for (const id of owners) writers.set(id, id)
+  for (const [id, candidates] of claims)
+    if (!indexed.has(slotName(id)) && !owners.has(id) && candidates.size === 1)
+      writers.set(id, [...candidates][0])
+  const indirect = new Map<string, Set<string>>()
+  for (const group of histories) {
+    const targets = new Set(group.flatMap((id) => writers.get(id) ?? []))
+    if (targets.size !== 1) continue
+    const [owner] = targets
+    for (const id of group) {
+      if (writers.has(id) || claims.has(id) || indexed.has(slotName(id))) continue
+      if (!indirect.has(id)) indirect.set(id, new Set())
+      indirect.get(id)!.add(owner)
+    }
+  }
+  for (const [id, candidates] of indirect)
+    if (candidates.size === 1) writers.set(id, [...candidates][0])
+  // A v2 branch alone is not proof of a distinct installation. Upgrade verified
+  // histories before importing rows, including the current writer's first save.
+  if (identity) verified.push([...historyIds(identity.knownLocalRuntimeIds), writer])
+  const byMachine = new Map<string, string[]>()
+  for (const [id, machine] of machines) {
+    if (!byMachine.has(machine)) byMachine.set(machine, [])
+    byMachine.get(machine)!.push(id)
+  }
+  for (const ids of byMachine.values()) {
+    ids.sort()
+    for (const id of ids) writers.set(id, ids[0])
+  }
+
+  // Collect against the unchanged writer map. Each machine now has one canonical
+  // writer, so two distinct candidates mean the legacy key must stay independent.
+  const candidates = new Map<string, Set<string>>()
+  const legacyGroups: string[][] = []
+  const claim = (id: string, target: string) => {
+    if (!candidates.has(id)) candidates.set(id, new Set())
+    candidates.get(id)!.add(target)
+  }
+  for (const group of verified) {
+    const ids = [...new Set(group.map((id) => writers.get(id) ?? id))]
+    const active = ids.filter((id) => machines.has(id))
+    if (!active.length) legacyGroups.push(ids)
+    for (const id of ids) {
+      if (machines.has(id)) continue
+      for (const target of active) claim(id, target)
+    }
+  }
+  const retired: Retirements = {}
+  for (const { meta, data } of snapshots.values()) {
+    for (const [id, entry] of Object.entries(meta.retiredSlots ?? {})) {
+      const old = snapshots.get(id)
+      if (!old || old.meta.machineId || !entry || old.checksum !== entry.checksum ||
+          !machines.has(entry.target) || machines.has(id)) continue
+      const aliases = new Map(writers).set(id, entry.target)
+      if (!coversLegacy(data, old.data, aliases)) continue
+      claim(id, writers.get(entry.target)!)
+      retired[id] = entry
+    }
+  }
+  for (const [id, targets] of candidates) {
+    if (targets.size !== 1) {
+      delete retired[id]
+      continue
+    }
+    writers.set(id, [...targets][0])
+    if (retired[id]) indexed.delete(slotName(id))
+  }
+  for (const group of legacyGroups) {
+    const eligible = group.filter((id) => (candidates.get(id)?.size ?? 0) <= 1)
+    const ids = [...new Set(eligible.map((id) => writers.get(id) ?? id))]
+    const active = ids.filter((id) => machines.has(id))
+    if (active.length > 1) continue
+    const target = active[0] ?? ids.filter((id) => owners.has(id)).at(-1)
+    if (!target) continue
+    for (const id of ids) if (!machines.has(id)) writers.set(id, target)
+  }
+  // A direct runtime claim may itself point at a writer just canonicalized above.
+  for (const [id, target] of writers) {
+    let owner = target
+    while (writers.has(owner) && writers.get(owner) !== owner) owner = writers.get(owner)!
+    writers.set(id, owner)
+  }
+  const pendingRetirement: Retirements = {}
+  for (const [id, row] of snapshots) {
+    if (retired[id]) continue
+    if (tables.some((table) => Object.keys(row.data[table]).length)) peers.push(row.data)
+    const target = writers.get(id)
+    if (hub && target && id !== target && machines.has(target) && !row.meta.machineId)
+      pendingRetirement[id] = { target, checksum: row.checksum }
   }
   // Provisioning must never delay importing replicas or advancing the local clock.
   return {
     peers,
-    repoId: project.id,
+    writers,
+    repoId,
     get count() {
       return indexed.size
     },
-    async save(m: Mirror) {
+    async save(
+      m: Mirror, liveRuntimeId?: string, knownRuntimeIds?: string[], environments?: State['environments']
+    ) {
+      // Export only observed IDs from the same pairing, never installation IDs,
+      // environment names or an unverified transitive runtimeAliases table.
+      const groups = new Map<string, string[]>()
+      for (const [id, config] of Object.entries(environments ?? {})) {
+        const group = validId(config?.installationId) ? 'installation:' + config.installationId : 'env:' + id
+        groups.set(group, historyIds(groups.get(group), ...historyIds(config?.seenRuntimeIds)))
+      }
+      const paired = [...groups.values()].filter((ids) => ids.length > 1).slice(0, 64)
+      // Publish the retirement ledger in the same checked snapshot as the merged
+      // data. A failed write leaves the legacy slot live. Changed checksums reimport.
+      const ledger = hub ? { ...retired, ...pendingRetirement } : {}
+      for (const id of Object.keys(ledger))
+        if (!coversLegacy(m, snapshots.get(id)!.data, writers))
+          throw Error('Legacy slot not merged')
+      const snapshot = () =>
+        encode(m, writer, liveRuntimeId, knownRuntimeIds, paired.length ? paired : undefined, {
+          machineId: identity?.machineId,
+          verifiedHistories: identity?.machineId ? installationHistories(environments) : undefined,
+          retiredSlots: hub && Object.keys(ledger).length ? ledger : undefined
+        })
       if (hub) {
         if (!ownSlot) {
           await provision(writer)
           ownSlot = await confirmSlot(run, writer)
           if (ownSlot) indexed.add(name)
         }
-        if (ownSlot) await write(run, ownSlot, encode(m, writer))
+        if (ownSlot) {
+          await write(run, ownSlot, snapshot())
+          if (identity?.machineId)
+            for (const id of Object.keys(pendingRetirement)) indexed.delete(slotName(id))
+        }
         const done: string[] = []
         for (const request of queue) {
           try {
@@ -721,8 +1277,124 @@ export async function slots(run: Run, writer: string, hub: boolean, expected?: s
         return !!ownSlot
       } else if (!ownSlot) await register(run, main, [writer], [])
       if (!ownSlot) return false
-      await write(run, ownSlot, encode(m, writer))
+      await write(run, ownSlot, snapshot())
       return true
     }
   }
+}
+
+function installationHistories(environments: State['environments']) {
+  const groups = new Map<string, string[]>()
+  for (const config of Object.values(environments ?? {})) {
+    const key = config?.installationId
+    if (!validId(key)) continue
+    groups.set(key, historyIds(groups.get(key), config.runtimeId, ...historyIds(config.seenRuntimeIds)))
+  }
+  return [...groups.values()].filter((ids) => ids.length > 1).slice(0, 64)
+}
+
+function historyIds(previous: unknown, ...ids: unknown[]) {
+  const all = [...(Array.isArray(previous) ? previous : []), ...ids].filter(validId)
+  return [...new Set(all.reverse())].slice(0, 64).reverse()
+}
+
+export function rememberLocal(s: State, live?: string) {
+  s.knownLocalRuntimeIds = historyIds(s.knownLocalRuntimeIds ?? [s.localRuntimeId], live)
+  if (!s.localRuntimeId) return
+  for (const id of s.knownLocalRuntimeIds)
+    if (id !== s.localRuntimeId && !s.knownWriterIds?.includes(id))
+      (s.runtimeAliases ??= {})[id] = s.localRuntimeId
+}
+
+// Link histories in both directions. Slot writers outrank provisional discovery IDs,
+// and the local writer always owns its own namespace, even before the first upload.
+export function reconcileHosts(s: State, hosts: Environment[], writers = new Map<string, string>()) {
+  const configs = (s.environments ??= {})
+  const owners = new Set(Array.isArray(s.knownWriterIds) ? s.knownWriterIds.filter(validId) : [])
+  if (s.localRuntimeId) owners.add(s.localRuntimeId)
+  for (const [id, owner] of writers) if (id !== owner) owners.delete(id)
+  for (const writer of writers.values()) owners.add(writer)
+  s.knownWriterIds = [...owners].sort()
+  const parent = new Map<string, string>()
+  function root(id: string): string {
+    let current = id
+    while (parent.has(current)) current = parent.get(current)!
+    if (id !== current) parent.set(id, current)
+    return current
+  }
+  function link(id: string, owner: string) {
+    const from = root(id)
+    const to = root(owner)
+    if (from === to || (owners.has(from) && owners.has(to))) return
+    if (owners.has(from)) parent.set(to, from)
+    else parent.set(from, to)
+  }
+  for (const [live, writer] of writers) link(live, writer)
+  for (const [id, owner] of Object.entries(s.runtimeAliases ?? {})) link(id, owner)
+  if (s.localRuntimeId)
+    for (const id of historyIds(s.knownLocalRuntimeIds)) link(id, s.localRuntimeId)
+  for (const h of hosts) {
+    const live = h.liveRuntimeId ?? h.runtimeId
+    const prior = configs[h.id]
+    const replaced = prior?.installationId && h.installationId && prior.installationId !== h.installationId
+    // A positive installation change is different from a missing discovery field.
+    if (replaced && s.syncConfig?.mode === 'client' && s.syncConfig.targetEnvId === h.id)
+      s.syncConfig = { mode: 'off', targetEnvId: null }
+    const config = replaced || !prior ? { enabled: false } : prior
+    configs[h.id] = config
+    config.installationId = h.installationId ?? config.installationId
+    config.runtimeId ??= live
+    config.seenRuntimeIds = historyIds(config.seenRuntimeIds ?? [config.runtimeId], live)
+  }
+  const installations = new Map<string, string>()
+  for (const config of Object.values(configs)) {
+    if (!validId(config?.runtimeId)) continue
+    const owner = config.runtimeId
+    for (const id of historyIds(config.seenRuntimeIds)) link(id, owner)
+    if (validId(config.installationId)) {
+      link(owner, installations.get(config.installationId) ?? owner)
+      installations.set(config.installationId, owner)
+    }
+  }
+  // Older clients sometimes kept a process UUID in the environment selector
+  // while already tracking the newer UUID separately. Retain both before migration.
+  const cfg = s.syncConfig
+  if (cfg?.mode === 'client' && validId(cfg.targetEnvId)) {
+    const selector = cfg.targetEnvId
+    const runtime = cfg.targetRuntimeId
+    const match = hosts.find((h) => h.id === selector) ??
+      hosts.find((h) => configs[h.id].installationId === selector) ??
+      hosts.find((h) => root(h.runtimeId) === root(selector)) ??
+      hosts.find((h) => validId(runtime) && root(h.runtimeId) === root(runtime))
+    if (match) {
+      const config = configs[match.id]
+      const legacy = selector !== match.id && selector !== config.installationId ? selector : runtime
+      if (validId(legacy) && !config.seenRuntimeIds?.includes(legacy) &&
+          root(legacy) !== s.localRuntimeId && !configs[legacy] &&
+          !hosts.some((h) => h.id !== match.id && root(h.runtimeId) === root(legacy))) {
+        config.seenRuntimeIds = historyIds(config.seenRuntimeIds, legacy)
+        link(legacy, match.runtimeId)
+      }
+      cfg.targetEnvId = match.id
+    }
+  }
+  const canonical = root
+  const aliases: Record<string, string> = {}
+  for (const id of [...parent.keys(), ...parent.values()]) {
+    const owner = canonical(id)
+    if (owner !== id) aliases[id] = owner
+  }
+  s.runtimeAliases = aliases
+  for (const config of Object.values(configs))
+    if (validId(config?.runtimeId)) config.runtimeId = canonical(config.runtimeId)
+  const resolved = hosts.map((h) => ({
+    ...h,
+    liveRuntimeId: h.liveRuntimeId ?? h.runtimeId,
+    runtimeId: canonical(h.liveRuntimeId ?? h.runtimeId)
+  }))
+  if (cfg?.mode === 'client') {
+    const host = resolved.find((h) => h.id === cfg.targetEnvId)
+    if (host) cfg.targetRuntimeId = host.runtimeId
+  }
+  return resolved
 }

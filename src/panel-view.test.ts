@@ -95,6 +95,7 @@ test('任务统计、活跃去重与未读状态准确反映任务和跨 Bot 态
     ...initialState(),
     tasks,
     sessions,
+    watches: sessions,
     degraded: [],
     now,
     summary: 'TASK HUB',
@@ -106,8 +107,8 @@ test('任务统计、活跃去重与未读状态准确反映任务和跨 Bot 态
   assert.equal(telemetry.p0Urgent, 1)
   assert.equal(telemetry.needs, 1)
   assert.equal(telemetry.unread, 1)
-  assert.equal(telemetry.reminders, 1)
-  assert.equal(telemetry.overdue, 1)
+  assert.equal(telemetry.reminders, 0)
+  assert.equal(telemetry.overdue, 0)
   assert.equal(telemetry.todayCount, 1)
   assert.equal(telemetry.activeTaskCount, 2)
   assert.equal(telemetry.botCount, 3)
@@ -118,7 +119,7 @@ test('任务统计、活跃去重与未读状态准确反映任务和跨 Bot 态
   const rows = activeRows({
     sessions: [...sessions, sessions[0]],
     tasks,
-    watches: sessions.slice(0, 2),
+    watches: sessions,
     now
   })
   assert.equal(rows.length, 3)
@@ -303,6 +304,7 @@ async function panel(preset = 'checkout', settings: Snapshot['settings'] = { lan
     degraded: [unsafe],
     sessions: [...sessions, { ...sessions[2], title: unsafe, botName: unsafe, chatId: unsafe }]
   }
+  snapshot.watches = snapshot.sessions.map(({ botName, chatId, title }) => ({ botName, chatId, title }))
   const attrs: Record<string, string> = {}
   const prefs = new Map([['orca-task-hub.preset', preset]])
   const calls: Action[] = []
@@ -373,7 +375,7 @@ async function panel(preset = 'checkout', settings: Snapshot['settings'] = { lan
       }
     }
   }
-  const code = ['keys.js','envelope.js', 'panel-i18n.js', 'panel-view.js', 'panel-ui.js', 'panel.js']
+  const code = ['slots.js','keys.js','envelope.js', 'panel-i18n.js', 'panel-view.js', 'panel-ui.js', 'panel.js']
     .map(source)
     .join('\n')
     .replace(/^import \{[^}]*\} from .*$/gm, '')
@@ -450,6 +452,7 @@ test('面板真实 DOM 模板隔离图标、文本与不可信数据，预设随
 
 test('盯盘、转为任务、队列抽屉、排序、已读与任务分组共用事件入口', async () => {
   const { click, fire, html, snapshot, calls } = await panel()
+  snapshot.watches = []
   const binding = { bot: 'API Bot', chat: 'api-1' }
   await click('delete-task', { id: 'missing' })
   assert.ok(html('banner-root').includes('操作失败'))
@@ -468,6 +471,8 @@ test('盯盘、转为任务、队列抽屉、排序、已读与任务分组共�
   await click('switch-tab', { tab: 'active' })
   await click('open-session', binding)
   await click('plan', binding)
+  await fire('modal-rootsubmit')
+  await click('switch-tab',{tab:'active'})
   assert.equal(snapshot.watches?.length, 0)
   assert.equal(html().match(/api-server<\/span>/g)?.length, 1)
   assert.ok(
@@ -483,18 +488,13 @@ test('盯盘、转为任务、队列抽屉、排序、已读与任务分组共�
   const task = snapshot.tasks[0]
   const id = task.id
   await click('toggle-ops', { id })
-  assert.equal(html().match(/class="ui-seg"/g)?.length, 4)
+  assert.equal(html().match(/class="ui-seg"/g)?.length, 1)
   for (const action of ['set-priority']) {
     await click(action, { id, priority: 'P0' })
     assert.equal(task.priority, 'P0')
   }
-  await click('quick-remind', { id, mins: '30' })
-  await click('quick-target', { id, hour: '12' })
-  assert.ok(task.reminderAt && task.targetAt)
-  await click('clear-remind', { id })
-  await click('clear-target', { id })
-  assert.equal(task.reminderAt, null)
-  assert.equal(task.targetAt, null)
+  assert.ok(html().includes('data-action="replan"'))
+
   await click('move-task', { id, dir: '-1' })
   await click('mark-read', { id })
   await click('open-task', { id })
@@ -502,7 +502,7 @@ test('盯盘、转为任务、队列抽屉、排序、已读与任务分组共�
     calls.slice(-2).map((a) => a.kind),
     ['read', 'open']
   )
-  await click('set-bucket', { id, bucket: 'later' })
+  task.bucket='later'
   await click('switch-tab', { tab: 'all' })
   await click('set-bucket-filter', { bucket: 'today' })
   assert.ok(html().includes('无匹配任务'))
@@ -520,24 +520,24 @@ test('新建、编辑、完成、恢复、删除与规则弹窗支持快捷档�
   await fire('modal-rootsubmit')
   assert.ok(html('modal-root').includes('请填写任务标题'))
   await fire('modal-rootinput', { name: 'title', value: unsafe })
-  await fire('modal-rootinput', { name: 'notes', value: unsafe })
+  assert.ok(!html('modal-root').includes('agent_estimate'))
   await fire('modal-rootchange', { name: 'binding', value: '["API Bot","api-1"]' })
+  assert.ok(html('modal-root').includes('agent_estimate'))
   await click('modal-priority', { priority: 'P2' })
-  await click('modal-bucket', { bucket: 'active' })
-  await click('modal-remind-preset', { mins: '120' })
-  await click('modal-target-preset', { hour: '18' })
+  await click('slot',{slot:'tomorrow_mid'})
+
   await fire('modal-rootsubmit')
   const t = snapshot.tasks[0]
-  assert.ok(t.targetAt && t.reminderAt && t.binding)
+  assert.ok(t.targetAt && !t.reminderAt && t.binding)
   assert.equal(t.title, unsafe)
   assert.equal(t.priority, 'P2')
-  assert.equal(t.bucket, 'active')
+  assert.equal(t.targetSlot,'tomorrow_mid')
   await click('edit-task', { id: t.id })
-  await click('modal-remind-clear')
-  await click('modal-target-clear')
+  await click('slot',{slot:'agent_estimate'})
+
   await fire('modal-rootsubmit')
   assert.equal(t.targetAt, null)
-  assert.equal(t.reminderAt, null)
+  assert.equal(t.reminderAt,undefined)
   await click('toggle-done', { id: t.id, done: 'true' })
   await click('toggle-done-list')
   assert.ok(html().includes('is-done'))
@@ -718,6 +718,8 @@ test('双语切换、两视图拍板、选项与输入、静态标题无折叠�
     last?.kind === 'decide' && JSON.stringify(last.choices) === '[[0,1]]' && last.note === 'OK'
   )
   await click('plan', { bot: c.botName, chat: c.chatId })
+  await fire('modal-rootsubmit')
+  await click('switch-tab',{tab:'active'})
   await click('switch-tab', { tab: 'all' })
   assert.ok(html().includes('SUBMIT') && html().includes('已准备方案 A/B 与 metrics'))
   assert.ok(!/ui-sec-title[^>]*>[^<]*<span[^>]*>[▸▶]/.test(html()))
@@ -727,11 +729,13 @@ test('双语切换、两视图拍板、选项与输入、静态标题无折叠�
   assert.ok(html('tabs-root').includes('>任务<'))
 })
 
-test('过期会话仅在挑选器可见，底栏空态不堆零值', async () => {
+test('未盯盘的活跃会话仅在挑选器可见，底栏空态不堆零值', async () => {
   const { snapshot, click, html } = await panel()
-  snapshot.sessions = [{ ...sessions[2], lastActivityAt: now - 13 * 3600000 }]
+  snapshot.watches = []
+  snapshot.sessions = [{ ...sessions[2], lastActivityAt: now, running: true, permissionBlocked: true, needs: sessions[0].needs }]
   await click('language')
   assert.ok(html('footer-root').includes('ALL CLEAR'))
+  assert.ok(html().includes('No watched sessions yet'))
   assert.ok(!html().includes('ci-1'))
   await click('picker')
   assert.ok(html('modal-root').includes('ci-1'))
@@ -747,9 +751,11 @@ test('摘要去掉 Orca 邮件信封、系统前缀和边界符，保留主题�
 })
 
 test('两视图操作合入顶行，只读信息无按钮外框', async () => {
-  const { click, html, snapshot } = await panel()
+  const { fire,click, html, snapshot } = await panel()
   const { botName, chatId } = snapshot.sessions[0]
   await click('plan', { bot: botName, chat: chatId })
+  await fire('modal-rootsubmit')
+  await click('switch-tab',{tab:'active'})
   for (const tab of ['active', 'all']) {
     await click('switch-tab', { tab })
     const rows = (name: string, root = 'viewport') =>
@@ -778,7 +784,7 @@ test('两视图操作合入顶行，只读信息无按钮外框', async () => {
 })
 
 test('会话选择器与卡片同步普通、盯盘、任务和退回状态', async () => {
-  const { click, html, snapshot } = await panel()
+  const { fire,click, html, snapshot } = await panel()
   const c = snapshot.sessions[0]
   snapshot.sessions = [c]
   const binding = { bot: c.botName, chat: c.chatId }
@@ -794,6 +800,8 @@ test('会话选择器与卡片同步普通、盯盘、任务和退回状态', as
   assert.ok(!html('modal-root').includes('data-action="watch"'))
   assert.ok(html('modal-root').includes('>WATCH<'))
   await click('plan', binding)
+  await fire('modal-rootsubmit')
+  await click('switch-tab',{tab:'active'})
   const id = snapshot.tasks[0].id
   await click('toggle-ops', { id })
   for (const label of ['TO WATCH', 'DELETE']) assert.ok(html().includes('>' + label + '<'))
@@ -816,12 +824,13 @@ test('手动任务标题为静态文本，完成框可操作', async () => {
   assert.match(html(), /data-action="toggle-done"/)
 })
 
-test('过期自动会话置顶优先于待拍板，取消后恢复自动过期', async () => {
+test('旧版显式置顶优先于待拍板，取消后移出', async () => {
   const { click, html, snapshot } = await panel()
   const chat = { ...sessions[2], running: false, needs: undefined, lastActivityAt: now }
   snapshot.sessions = [sessions[0], chat]
+  snapshot.watches = [sessions[0], { ...chat, pinned: true, auto: true }]
   const data = { bot: chat.botName, chat: chat.chatId }
-  await click('toggle-pin', data)
+  await click('refresh')
   snapshot.now += 13 * 3600000
   assert.equal(activeRows(snapshot)[0].c.chatId, chat.chatId)
   assert.match(
@@ -864,20 +873,20 @@ test('中英顶栏与规则统一使用 SVG，分级名称和说明一一对应'
       'en',
       ['紧急主线', '今日重点', '常规跟进', '低优后台'],
       [
-        '拍板/未读即弹 · 超时催办',
-        '待拍板与到期提醒',
-        '目标与回看到期提醒',
-        '静音免扰 · 仅回看到期'
+        '拍板催办与排期风险',
+        '待拍板与排期风险',
+        '节点进度风险',
+        '后台节点风险'
       ]
     ],
     [
       'zh',
       ['Critical', 'Focus', 'Routine', 'Backlog'],
       [
-        'Decision, unread & timeout alert',
-        'Decision & due alerts',
-        'Target & snooze due only',
-        'Muted · snooze due only'
+        'Decision escalation & risk',
+        'Decisions & risk',
+        'Checkpoint risk',
+        'Background risk'
       ]
     ]
   ] as const) {
@@ -1059,7 +1068,7 @@ test('待授权进入待处理、显示工具与底栏、点击跳转', async ()
   assert.equal(calls.at(-1)?.kind, 'open-session')
 })
 
-test('两视图仅点亮聚焦未读、到期与未解除的阻塞，阻塞优先', async () => {
+test('两视图仅点亮聚焦未读、排期风险与未解除的阻塞，阻塞优先', async () => {
   const { html, snapshot, listeners, click } = await panel()
   const c = { ...sessions[1] }
   snapshot.sessions = [c]
@@ -1104,12 +1113,15 @@ test('两视图仅点亮聚焦未读、到期与未解除的阻塞，阻塞优�
       render(priority === 'P0' || priority === 'P1' ? 'focus' : '')
     }
     task.targetAt = now
+    render('')
+    task.risk='overdue'
     render('focus')
     assert.match(html(), /ui-tag--due/)
     task.done = true
     if (tab === 'all') render('')
     task.done = false
     delete task.targetAt
+    delete task.risk
     render('')
   }
 })
@@ -1321,7 +1333,7 @@ test('任务工具栏按开放任务显示，筛选可叠加重置，移动固�
   assert.match(html(), /test-P1[^]*test-P0[^]*test-P3/)
 })
 
-test('智能排序实时响应拍板、授权与到期提醒，再按优先级、目标及活跃度排序', () => {
+test('智能排序实时响应拍板、授权与排期风险，再按优先级、目标及活跃度排序', () => {
   const chats = [
     sessions[0],
     { ...sessions[1], permissionBlocked: true },
@@ -1336,6 +1348,8 @@ test('智能排序实时响应拍板、授权与到期提醒，再按优先级�
   const order = (time: number, sortMode = 'smart') =>
     groupTasks(tasks, 'bucket', { sortMode }, chats, time).active.map((t: Task) => t.id).join('')
   assert.equal(order(now - 1), '432105')
+  assert.equal(order(now), '432105')
+  Object.assign(tasks[5],{risk:'lag'})
   assert.equal(order(now), '543210')
   assert.equal(order(now, 'manual'), '012345')
 })
@@ -1410,7 +1424,7 @@ test('智能下移只交换今日相邻项，切入手动时保留稍后组所�
 
 test('中英文会话操作、筛选、任务页和空状态统一使用任务名称', async () => {
   for (const language of ['en', 'zh'] as const) {
-    const { click, html, snapshot } = await panel('checkout', { language })
+    const { fire,click, html, snapshot } = await panel('checkout', { language })
     const en = language === 'en'
     const c = snapshot.sessions[0]
     const binding = { bot: c.botName, chat: c.chatId }
@@ -1426,6 +1440,8 @@ test('中英文会话操作、筛选、任务页和空状态统一使用任务�
       : '暂无任务。可点右上角「+ 新建任务」，或在「01 活跃会话」卡片右侧点「任务」转入。'))
     await click('switch-tab', { tab: 'active' })
     await click('plan', binding)
+    await fire('modal-rootsubmit')
+    await click('switch-tab',{tab:'active'})
     assert.ok(html().includes(en ? 'title="Edit task"' : 'title="编辑任务"'))
     await click('toggle-ops', { id: snapshot.tasks[0].id })
     assert.ok(html().includes(en ? '>Schedule<' : '>排期<'))
@@ -1439,4 +1455,104 @@ test('Offline cards disable both full messages and replies', async () => {
   listeners.get('hub.changed')!(snapshot)
   assert.match(html(), /data-action="full-message" disabled/)
   assert.match(html(), /data-action="toggle-reply" disabled/)
+})
+
+test('Only explicit watches and open bindings survive activity changes and filters', async () => {
+  const { snapshot, click, html } = await panel()
+  snapshot.watches = []
+  const c = { ...sessions[0], running: true, permissionBlocked: true, hostUnread: true }
+  snapshot.sessions = [c]
+  const binding = { botName: c.botName, chatId: c.chatId }
+  const telemetry = computeTelemetry(snapshot)
+  assert.deepEqual([telemetry.sessionCount, telemetry.liveRunning, telemetry.liveNeeds], [0, 0, 0])
+  assert.deepEqual(activeRows(snapshot), [])
+  apply(snapshot, { kind: 'plan', binding }, [c], now)
+  assert.equal(activeRows(snapshot).length, 1)
+  await click('filter', { filter: 'watch' })
+  assert.ok(html().includes('暂无匹配会话'))
+  snapshot.tasks[0].done = true
+  assert.deepEqual(activeRows(snapshot), [])
+  snapshot.tasks[0].done = false
+  apply(snapshot, { kind: 'dismiss', binding }, [c], now)
+  c.lastActivityAt++
+  c.lastSaid = c.replySignature = 'new reply'
+  apply(snapshot, { kind: 'toggle-pin', binding }, [c], now)
+  assert.equal(snapshot.tasks.length, 1)
+  assert.equal(snapshot.tasks[0].binding, undefined)
+  assert.deepEqual(activeRows(snapshot), [])
+})
+
+test('Dismiss clears the draft and the same event with more questions renders a fresh form', async () => {
+  const { snapshot, click, html, listeners } = await panel()
+  const c = (snapshot.sessions[0] = {
+    ...snapshot.sessions[0],
+    decisionSig: 'v1',
+    needs: {
+      key: 'q',
+      text: 'q',
+      items: [
+        {
+          eventId: 'e',
+          number: '1',
+          title: 'q',
+          text: 'q',
+          gist: '',
+          decisions: [
+            {
+              question: 'one',
+              multi: false,
+              replies: [{ label: 'YES', detail: '', recommended: false }]
+            }
+          ]
+        }
+      ]
+    }
+  })
+  const session = JSON.stringify([c.botName, c.chatId])
+  await click('tray', { key: session })
+  await click('choose', { key: JSON.stringify([session, 'e', 'v1']), i: '0', j: '0' })
+  await click('dismiss-decision', { key: session, sig: 'v1' })
+  c.decisionSig = 'v2'
+  c.needs.items[0].decisions.push({ ...c.needs.items[0].decisions[0], question: 'two' })
+  listeners.get('hub.changed')!(snapshot)
+  await click('tray', { key: session })
+  assert.equal(html().match(/data-action="choose"/g)?.length, 2)
+  assert.ok(!html().includes('ui-decision-opt is-active'))
+})
+test('Compact actions keep identical labels and both guides document negotiated schedules', () => {
+  const js = source('panel.js')
+  assert.ok(!/Hide reply|Hide message|收起全文|收起回复/.test(js))
+  assert.ok(source('panel.css').includes('flex-wrap: nowrap'))
+  for (const file of ['../README.md', '../README_CN.md']) {
+    const guide = source(file)
+    for (const word of [
+      '[AUTO]',
+      '14:00–22:00',
+      'Decision',
+      file.includes('CN') ? '问进度' : 'Status?'
+    ])
+      assert.ok(guide.includes(word))
+    assert.ok(!/30 minutes or two hours|2 小时后回看/.test(guide))
+  }
+})
+
+test('Status on task cards carries the chosen ID while Active requests the entire session', async () => {
+  const { snapshot, html, click, calls } = await panel()
+  const c = snapshot.sessions[0]
+  snapshot.tasks = ['first', 'second'].map((id, order) => ({
+    id,
+    title: id,
+    binding: c,
+    order,
+    source: 'manual',
+    priority: 'P1',
+    bucket: 'today'
+  }))
+  await click('switch-tab', { tab: 'active' })
+  assert.ok(!html().includes('data-task="second"'))
+  await click('switch-tab', { tab: 'all' })
+  assert.ok(html().includes('data-task="second"'))
+  await click('status', { key: JSON.stringify([c.botName, c.chatId]), task: 'second' })
+  const action = calls.at(-1)
+  assert.ok(action?.kind === 'status' && action.taskId === 'second')
 })

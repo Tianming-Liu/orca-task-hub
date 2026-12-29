@@ -1,4 +1,18 @@
-// @ts-ignore Share the panel's deduplication and automatic watch window.
+import {
+  clockText,
+  nextClock,
+  scheduleDigest,
+  parseTriggerSig,
+  stageHandshake,
+  resetHandshake,
+  bucket,
+  current,
+  risk,
+  stamp
+} from './schedule'
+// @ts-ignore Shared with panel
+import { slots } from './slots.js'
+// @ts-ignore Share the panel's tracked session list.
 import { activeRows, groupTasks } from './panel-view.js'
 import { translate } from './i18n'
 import {
@@ -59,11 +73,24 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
       }
       return
     case 'environment':
-      ;(state.environments ??= {})[action.id] = { enabled: action.enabled }
+      ;(state.environments ??= {})[action.id] = {
+        ...state.environments?.[action.id],
+        enabled: action.enabled
+      }
       return
     case 'mirror':
       state.syncConfig = { mode: action.mode, targetEnvId: action.targetEnvId }
       return
+    case 'dismiss-decision': {
+      const c = lookup(sessions, action.binding)
+      if (!c?.decisionSig || c.decisionSig !== action.sig) return
+      ;(state.dismissedDecisions ??= {})[bindingKey(c)] = {
+        dismissedDecisionSig: action.sig,
+        dismissedDecisionHlc: stamp(state, now)
+      }
+      return
+    }
+    case 'status':
     case 'reply-session':
     case 'decide':
       return
@@ -75,16 +102,7 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
       else if (watch?.auto && watch.pinned)
         state.watches = state.watches?.filter((w) => w !== watch)
       else if (watch) watch.pinned = !watch.pinned
-      else {
-        const c = lookup(sessions, action.binding)
-        if (!c) throw Error('会话不可用')
-        ;(state.watches ??= []).push({
-          ...action.binding,
-          title: c.title,
-          pinned: true,
-          auto: true
-        })
-      }
+      else return // A stale pin action must not re-add a removed session.
       delete state.dismissedAutoSignatures?.[key]
       delete state.ignoredAtActivityMs?.[key]
       return
@@ -130,6 +148,25 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
         action.rule.timeoutMinutes < 1
       )
         throw Error('规则无效')
+      if (action.start !== undefined || action.end !== undefined) {
+        const { start, end } = action
+        if (
+          start == null ||
+          end == null ||
+          !Number.isInteger(start) ||
+          !Number.isInteger(end) ||
+          start < 0 ||
+          end > 24 ||
+          start >= end
+        )
+          throw Error('工作时间无效')
+        state.settings = {
+          ...DEFAULT_SETTINGS,
+          ...state.settings,
+          workStartHour: start,
+          workEndHour: end
+        }
+      }
       state.rules[action.priority] = action.rule
       return
     case 'pin':
@@ -144,6 +181,8 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
       else if (!existing) {
         const c = lookup(sessions, action.binding)
         if (!c) throw Error('找不到会话')
+        delete state.dismissedAutoSignatures?.[bindingKey(c)]
+        delete state.ignoredAtActivityMs?.[bindingKey(c)]
         tasks.push({
           ...create('bot-session', c.title),
           binding: {
@@ -242,6 +281,30 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
   const t = action.kind === 'create' ? create('manual', '') : tasks.find((t) => t.id === action.id)
   if (!t) throw Error('任务不存在')
   switch (action.kind) {
+    case 'check': {
+      const item = t.checkpoints?.flatMap((c) => c.items).find((i) => i.id === action.item)
+      if (!item || typeof action.done !== 'boolean') throw Error('Unknown item')
+      t.scheduleDigest ??= scheduleDigest(t)
+      item.manualBaseDigest = t.scheduleDigest
+      item.manualDone = action.done
+      state.seenClock = nextClock(state, now)
+      item.manualHlc = clockText(state.seenClock)
+      return
+    }
+    case 'replan': {
+      if (!t.binding || t.done) throw Error('Task unavailable')
+      t.scheduleBindingKey = bindingKey(t.binding)
+      t.handshakeAt = Math.max(now, (t.handshakeAt ?? 0) + 1)
+      delete t.lastParsedSig
+      const session = lookup(sessions, t.binding)
+      t.bindingBaseline = session ? parseTriggerSig(session) : undefined
+      stageHandshake(t, session, now)
+      delete t.scheduleDigest
+      t.planStatus = 'pending'
+      delete t.riskText
+      t.scheduleHlc = stamp(state, now)
+      return
+    }
     case 'to-watch': {
       if (!t.binding || t.done) throw Error('任务无效')
       const key = bindingKey(t.binding)
@@ -315,6 +378,20 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
             chatId: c.chatId
           }
         else delete t.binding
+        delete t.checkpoints
+        delete t.riskText
+        t.scheduleHlc = c ? stamp(state, now) : undefined
+        delete t.scheduleDigest
+        t.handshakeAt = c ? now : undefined
+        resetHandshake(t)
+        t.planStatus = c ? 'pending' : undefined
+        if (c) stageHandshake(t, c, now)
+        t.scheduleBindingKey = c ? bindingKey(c) : undefined
+        delete t.notifiedRiskSig
+        delete t.risk
+        delete t.lastParsedSig
+        t.bindingBaseline = c ? parseTriggerSig(c) : undefined
+        if (t.targetSlot === 'agent_estimate') t.targetAt = null
         t.lastReadSignature = c?.replySignature ?? ''
         delete t.lastNotifiedSignature
         delete t.pendingSince
@@ -325,6 +402,27 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
           t[k] = e[k]
           if (t.notifiedDue) delete t.notifiedDue[k]
         }
+      }
+      if (e.targetSlot !== undefined || (!t.binding && t.targetSlot === 'agent_estimate')) {
+        const choices = slots(now, state.settings, !!t.binding)
+        const slot = choices.find((x: { id: string }) => x.id === e.targetSlot) ?? choices[0]
+        if (slot.id !== 'agent_estimate' || t.targetSlot !== slot.id || t.targetAt == null)
+          t.targetAt = slot.at
+        t.targetSlot = slot.id
+      }
+      if (t.done) {
+        delete t.checkpoints
+        delete t.riskText
+        delete t.planStatus
+        delete t.handshakeAt
+        resetHandshake(t)
+        delete t.scheduleDigest
+        delete t.risk
+      }
+      if (e.binding && t.binding) {
+        const key = bindingKey(t.binding)
+        delete state.dismissedAutoSignatures?.[key]
+        delete state.ignoredAtActivityMs?.[key]
       }
       if (t.binding && !t.done && state.watches)
         state.watches = state.watches.filter((w) => bindingKey(w) !== bindingKey(t.binding!))
@@ -373,36 +471,37 @@ export function syncReads(state: State, current: Session[], previous: Session[],
 
 export const activity = (c: Session) => JSON.stringify([c.replySignature, c.needs?.key, c.running])
 
-export function evaluate(state: State, sessions: Session[], now: number) {
+export function evaluate(
+  state: State, sessions: Session[], now: number, pendingReads?: Set<string>
+) {
   const tr = (text: string) => translate(state.settings?.language, text)
-  for (const c of sessions) {
-    const key = bindingKey(c)
-    const dismissed = state.dismissedAutoSignatures?.[key]
-    if (
-      !c.stale &&
-      !c.envOffline &&
-      dismissed &&
-      c.lastActivityAt > (state.ignoredAtActivityMs?.[key] ?? 0)
-    ) {
-      const [reply, needs] = JSON.parse(dismissed)
-      if ((c.replySignature && reply !== c.replySignature) || (c.needs && needs !== c.needs.key)) {
-        delete state.dismissedAutoSignatures![key]
-        delete state.ignoredAtActivityMs?.[key]
-      }
-    }
-  }
   const notices: { title: string; body: string }[] = []
-  const auth = sessions.filter((c) => c.permissionBlocked && !c.envOffline)
-  for (const c of auth) {
-    if (!state.authNotified?.includes(bindingKey(c)))
+  for (const t of state.tasks)
+    if (!t.done && (t.targetSlot || t.planStatus || t.checkpoints))
+      t.bucket = bucket(t, lookup(sessions, t.binding), now, state.settings)
+  const rows = activeRows({ ...state, sessions, now })
+  // Missing and offline rows are not evidence that an approval was resolved.
+  // activeRows emits a stale placeholder for a tracked chat until its host returns.
+  const previous = new Set(state.authNotified)
+  const retained: string[] = []
+  let authCount = 0
+  for (const { c } of rows as { c: Session }[]) {
+    const key = bindingKey(c)
+    if (c.stale || c.envOffline) {
+      if (previous.has(key)) retained.push(key)
+      continue
+    }
+    if (!c.permissionBlocked) continue
+    authCount++
+    retained.push(key)
+    if (!previous.has(key))
       notices.push({
         title: '◆ ' + tr('待授权') + ' · ' + c.botName,
         body: [c.title, c.toolName].filter(Boolean).join(' · ')
       })
   }
-  // An empty startup snapshot carries no evidence of a resolved approval.
-  if (auth.length) state.authNotified = auth.map(bindingKey)
-  else if (sessions.length) delete state.authNotified
+  if (retained.length) state.authNotified = retained
+  else delete state.authNotified
   let p0 = 0,
     hasDue = false,
     due = 0,
@@ -419,19 +518,29 @@ export function evaluate(state: State, sessions: Session[], now: number) {
     const fresh = (c && state.manualUnread?.[bindingKey(c)]) || unread(t, c)
     const reasons: string[] = []
     if (t.bucket === 'today') today++
-    const times = (['reminderAt', 'targetAt'] as const).filter((k) => t[k] != null && t[k]! <= now)
-    if (times.length) hasDue = true
-    if (p !== 'P3') {
-      if (p === 'P0' && (fresh || c?.needs || times.length)) p0++
-      if (times.length) due++
+    // Do not notify against yesterday's list while a new completion is being parsed.
+    const parsing = t.binding && pendingReads?.has(bindingKey(t.binding))
+    t.risk = risk(t, c, now, state.settings, !!parsing)
+    if (t.risk) {
+      hasDue = true
+      due++
+      const sig = JSON.stringify([t.id, current(t)?.id, t.risk, t.riskText])
+      if (!parsing && rule.enabled && t.notifiedRiskSig !== sig) {
+        reasons.push(
+          t.riskText || (state.settings?.language === 'zh' ? '节点进度滞后' : 'Checkpoint at risk')
+        )
+        t.notifiedRiskSig = sig
+      }
     }
+    if (p === 'P0' && (fresh || c?.needs || t.risk)) p0++
     if (!rule.enabled) {
       delete t.pendingSince
       continue
     }
     if (c && !c.stale && !c.envOffline) {
-      const question = (p === 'P0' || p === 'P1') && c.needs?.key
-      const reply = p === 'P0' && unread(t, c) && c.replySignature
+      const question = (p === 'P0' || p === 'P1') && c.needs && (c.decisionSig || c.needs.key)
+      const reply =
+        p === 'P0' && !t.planStatus && !c.decisionSig && unread(t, c) && c.replySignature
       const signature = JSON.stringify([question || '', reply || ''])
       if (question || reply) {
         const old = t.lastNotifiedSignature
@@ -457,12 +566,6 @@ export function evaluate(state: State, sessions: Session[], now: number) {
         if (!question) delete t.pendingKey
       } else delete t.pendingSince
     }
-    for (const k of times) {
-      if ((p === 'P3' && k === 'targetAt') || t.notifiedDue?.[k] === t[k]) continue
-      reasons.push(k === 'targetAt' ? '目标到期' : '回看到期')
-      t.notifiedDue ??= {}
-      t.notifiedDue[k] = t[k]!
-    }
     if (reasons.length) {
       t.lastNotifiedAt = now
       notices.push({
@@ -471,13 +574,12 @@ export function evaluate(state: State, sessions: Session[], now: number) {
       })
     }
   }
-  const rows = activeRows({ ...state, sessions, now })
   const needs = rows.filter((row: { hasDecision: boolean }) => row.hasDecision).length
   const replies = rows.filter(
     ({ fresh, task }: { fresh: boolean; task?: Task }) => fresh && task?.priority !== 'P3'
   ).length
   const parts = [
-    auth.length && '◆ ' + tr('授权') + ' ' + auth.length,
+    authCount && '◆ ' + tr('授权') + ' ' + authCount,
     p0 && 'P0:' + p0,
     needs && tr('待拍板') + ' ' + needs,
     replies && tr('未读') + ' ' + replies,

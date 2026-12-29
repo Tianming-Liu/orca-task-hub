@@ -6,7 +6,44 @@ export type Binding = { runtimeId?: string; botName: string; chatId: string }
 
 export type WatchedSession = Binding & { title: string; pinned?: boolean; auto?: boolean }
 
+export type Checkpoint = {
+  id: string
+  label: string
+  startAt: number
+  endAt: number
+  auto?: boolean
+  items: {
+    id: string
+    text: string
+    done: boolean
+    agentDone?: boolean
+    agentHlc?: string
+    manualDone?: boolean
+    manualHlc?: string
+    manualBaseDigest?: string
+  }[]
+}
 export type Task = {
+  targetSlot?: string
+  planStatus?: 'pending' | 'on_track' | 'at_risk'
+  riskText?: string
+  handshakeAt?: number
+  handshakeState?: 'unsent' | 'waiting' | 'cleared'
+  handshakeToken?: string
+  preHandshakeSaidHash?: string
+  preHandshakeDigest?: string
+  preHandshakeFullCaptured?: boolean
+  seenAssistantHashes?: string[]
+  currentAssistantHash?: string
+  scheduleDigest?: string
+  scheduleBindingKey?: string
+  scheduleHlc?: string
+  checkpoints?: Checkpoint[]
+  bindingBaseline?: string
+  lastParsedSig?: string
+  notifiedRiskSig?: string
+  risk?: string
+
   pinned?: boolean
   id: string
   source: 'bot-session' | 'manual' | 'bot-item'
@@ -44,6 +81,7 @@ export type Question = {
   }[]
 }
 export type Session = Binding & {
+  decisionSig?: string
   envName?: string
   envOffline?: boolean
   title: string
@@ -77,6 +115,8 @@ export type Environment = {
   id: string
   name: string
   runtimeId: string
+  liveRuntimeId?: string
+  installationId?: string
   hostPlatform?: string
   offline?: boolean
   enabled?: boolean
@@ -89,11 +129,29 @@ export type SyncConfig = {
 }
 export type State = {
   localRuntimeId?: string
-  environments?: Record<string, { enabled: boolean; runtimeId?: string }>
+  machineId?: string
+  knownLocalRuntimeIds?: string[]
+  knownWriterIds?: string[]
+  environments?: Record<
+    string,
+    {
+      enabled: boolean
+      runtimeId?: string
+      installationId?: string
+      seenRuntimeIds?: string[]
+    }
+  >
+  runtimeAliases?: Record<string, string>
   syncConfig?: SyncConfig
   mirror?: import('./sync').Mirror
   seq?: number
+  dismissedDecisions?: Record<
+    string,
+    { dismissedDecisionSig: string; dismissedDecisionHlc: string }
+  >
   settings?: {
+    workStartHour?: number
+    workEndHour?: number
     language: 'en' | 'zh'
     taskSort?: 'smart' | 'manual'
     taskGroup?: 'schedule' | 'priority'
@@ -116,6 +174,7 @@ export type State = {
   rules: Record<Priority, Rule>
 }
 export type Snapshot = State & {
+  planSendFailed?: boolean
   hosts?: Environment[]
   syncStatus?: string
   sessions: Session[]
@@ -126,12 +185,19 @@ export type Snapshot = State & {
 }
 
 export type Edit = Partial<
-  Pick<Task, 'title' | 'priority' | 'bucket' | 'notes' | 'targetAt' | 'reminderAt' | 'done'>
+  Pick<
+    Task,
+    'targetSlot' | 'title' | 'priority' | 'bucket' | 'notes' | 'targetAt' | 'reminderAt' | 'done'
+  >
 > & {
   binding?: Binding | null
 }
-export type Transcript = { messages: { role: string; text: string }[] }
+export type Transcript = { messages: { role: string; text: string; at?: number }[] }
 export type Action =
+  | { kind: 'dismiss-decision'; binding: Binding; sig: string }
+  | { kind: 'status'; binding: Binding; taskId?: string }
+  | { kind: 'check'; id: string; item: string; done: boolean }
+  | { kind: 'replan'; id: string }
   | { kind: 'environment'; id: string; enabled: boolean }
   | { kind: 'mirror'; mode: SyncConfig['mode']; targetEnvId: string | null }
   | { kind: 'reply-session'; binding: Binding; text: string }
@@ -156,9 +222,11 @@ export type Action =
     ))
   | { kind: 'reorder' | 'refresh' }
   | { kind: 'follow'; value: boolean }
-  | { kind: 'rule'; priority: Priority; rule: Rule }
+  | { kind: 'rule'; start?: number; end?: number; priority: Priority; rule: Rule }
 
 export const DEFAULT_SETTINGS = {
+  workStartHour: 14,
+  workEndHour: 22,
   language: 'en',
   taskSort: 'smart',
   taskGroup: 'schedule'

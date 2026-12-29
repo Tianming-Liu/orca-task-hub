@@ -1,5 +1,7 @@
 import { assert, test, mockHost, mountWorker } from 'orca/testing'
-import { capture, migrate, merge, decode, encode, slots, confirmSlot } from './sync'
+// @ts-ignore Shared panel model
+import { activeRows } from './panel-view.js'
+import { capture, readSlots, reconcileHosts, resume, migrate, merge, decode, encode, slots, confirmSlot } from './sync'
 import { apply, evaluate } from './model'
 import {
   bindingKey,
@@ -10,7 +12,7 @@ import {
   type Action
 } from './protocol'
 import { Circuit, scoped, openChat, sendMessage, discover, type Run } from './cli'
-import { start, deactivate } from './worker'
+import { start, deactivate, resolveHost } from './worker'
 
 const binding = { runtimeId: 'A', botName: 'Studio', chatId: 'one' }
 const chat: Session = {
@@ -83,7 +85,11 @@ test('Two independent writers converge after offline edits, moves, reads, pin, i
     merge(a, pair)
     merge(b, pair.reverse())
     assert.deepEqual(wire(a), wire(b))
-    assert.deepEqual(a.tasks, b.tasks)
+    const shared = (s: State) => s.tasks.map(({
+      bindingBaseline, lastParsedSig, notifiedRiskSig, risk,
+      ...task
+    }) => task)
+    assert.deepEqual(shared(a),shared(b))
     assert.deepEqual(a.reads, b.reads)
   }
   edit(a, { kind: 'watch', binding })
@@ -96,7 +102,7 @@ test('Two independent writers converge after offline edits, moves, reads, pin, i
   assert.equal(a.watches?.[0].pinned, true)
   assert.equal(b.tasks.length, 2)
   assert.equal(a.tasks[1].binding?.runtimeId, 'B')
-  assert.ok(a.dismissedAutoSignatures?.[bindingKey(other)])
+  assert.equal(a.dismissedAutoSignatures?.[bindingKey(other)], undefined)
   const [first, second] = a.tasks.map((t) => t.id)
   edit(a, { kind: 'move', id: first, direction: 1, visibleIds: [first, second] })
   exchange()
@@ -320,7 +326,7 @@ test('A newer read cannot cancel an ignore, nor can an older cache or a running 
     const next = migrate(a, 'A')
     evaluate(next, [{ ...c, ...change, lastActivityAt: 111 }], 170)
     capture(next, 170)
-    assert.equal(next.mirror!.sessionPrefs[k].state, 'normal')
+    assert.equal(next.mirror!.sessionPrefs[k].state, 'ignore')
   }
 })
 
@@ -697,7 +703,7 @@ test('Unpin while a client is awaiting provisioning survives the first upload af
   const a = migrate(initialState(), 'A'),
     b = migrate(initialState(), 'B')
   const pin: Action = { kind: 'toggle-pin', binding }
-  apply(a, pin, [chat], 100)
+  a.watches = [{ ...binding, title: chat.title, pinned: true, auto: true }]
   capture(a, 100)
   trees[1].comment = encode(a.mirror!, 'A')
   const pending = await slots(run, 'B', false)
@@ -839,5 +845,655 @@ test('Damaged rows in v1 and v2 do not prevent handler registration or discard v
     } finally {
       await w.deactivate()
     }
+  }
+})
+
+test('Restarts reuse the original slot and preserve pinned watches and open bindings on both hosts', async () => {
+  const { run, trees, main } = fakeRepo()
+  let primary = migrate(archive, 'A')
+  const planned = { ...binding, chatId: 'two' }
+  apply(primary, { kind: 'plan', binding: planned }, [{ ...chat, ...planned }], 10)
+  capture(primary, 11)
+  primary.syncConfig = { mode: 'hub', targetEnvId: null, hubRepoId: 'repo' }
+  const peer = migrate(initialState(), 'B')
+  peer.environments = { paired: { enabled: true, runtimeId: 'A', installationId: 'stable' } }
+  const original = JSON.stringify(primary.mirror)
+  for (const live of ['A', 'restart1', 'restart2']) {
+    primary = resume(primary, live)
+    assert.equal(primary.localRuntimeId, 'A')
+    assert.equal(primary.syncConfig?.hubRepoId, 'repo')
+    assert.equal(JSON.stringify(primary.mirror), original)
+    const own = await slots(run, primary.localRuntimeId!, false, 'repo')
+    assert.ok(await own.save(primary.mirror!, live))
+    const replica = await slots(run, 'B', false)
+    assert.equal(replica.writers.get(live), 'A')
+    assert.equal(replica.count, 1)
+    assert.equal(trees.length, 2)
+    assert.equal(main.comment, 'task-hub.sync.v2:')
+    merge(peer, replica.peers)
+    const remote = resolveHost({ id: 'paired', name: 'Host', runtimeId: live, installationId: 'stable' }, peer)
+    assert.equal(remote.liveRuntimeId, live)
+    for (const state of [primary, peer]) {
+      assert.equal(state.watches?.length, 1)
+      assert.equal(state.watches?.[0].pinned, true)
+      assert.equal(state.watches?.[0].runtimeId, remote.runtimeId)
+      assert.deepEqual(state.tasks[0].binding, planned)
+    }
+  }
+  assert.equal(resolveHost({ id: 'paired', name: 'Host', runtimeId: 'other', installationId: 'replacement' }, peer).runtimeId, 'other')
+})
+
+test('A newly paired client matches scanned chats to a restarted writer through the v2 slot', async () => {
+  const { run, trees } = fakeRepo()
+  const primary = migrate(archive, 'A')
+  trees[1].comment = encode(primary.mirror!, 'A', 'restart')
+  const client = migrate(initialState(), 'B')
+  client.environments = { paired: { enabled: true, runtimeId: 'restart', installationId: 'stable' } }
+  client.syncConfig = { mode: 'client', targetEnvId: 'paired', targetRuntimeId: 'restart' }
+  const raw: Run = async (args) => {
+    if (args[0] === 'status') return { runtime: { runtimeId: 'B2' } }
+    if (args[0] === 'environment')
+      return { environments: [{ id: 'paired', runtimeId: 'restart', installationId: 'stable' }] }
+    if (args[0] === 'repo' || (args[0] === 'worktree' && args[1] !== 'ps')) return run(args)
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[0] === 'agent') return { agents: [] }
+    if (args[1] === 'list') return { bots: args.includes('paired') ? [{ name: 'Studio' }] : [] }
+    if (args[1] === 'chats') {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      return { chats: [{ id: 'one', title: 'Review' }] }
+    }
+    return { items: [] }
+  }
+  const host = mockHost({ storage: { hub: JSON.parse(JSON.stringify(client)) } })
+  const w = await mountWorker({ default: (api) => start(api, raw, undefined, true), deactivate }, { host })
+  try {
+    for (let i = 0; i < 30; i++) {
+      const snapshot = await w.request('hub.get')
+      if (snapshot.syncConfig?.targetRuntimeId === 'A' && snapshot.sessions.length) break
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const s = await w.request('hub.get')
+    assert.equal(s.localRuntimeId, 'B')
+    assert.equal(s.syncConfig?.targetRuntimeId, 'A')
+    assert.equal(s.hosts?.[0].enabled, true)
+    assert.equal(s.watches?.[0].pinned, true)
+    assert.equal(bindingKey(s.sessions[0]), bindingKey(binding))
+    assert.equal(bindingKey(s.watches![0]), bindingKey(binding))
+  } finally {
+    await w.deactivate()
+  }
+})
+
+test('Remote dismissal defeats late watches and all new activity until explicit re-add', () => {
+  const a = migrate(archive, 'A')
+  const b = migrate(initialState(), 'B')
+  const stale = decode(encode(a.mirror!, 'A'), 'slot-A')!
+  merge(b, [stale])
+  apply(b, { kind: 'dismiss', binding }, [chat], 20)
+  capture(b, 20)
+  merge(a, [b.mirror!, stale])
+  const next = { ...chat, running: true, lastActivityAt: 50, lastSaid: 'new', replySignature: 'new',
+    permissionBlocked: true, needs: { key: 'decision', text: '?' } }
+  for (const s of [a, b]) {
+    const result = evaluate(s, [next], 51)
+    assert.deepEqual(result.notices, [])
+    assert.equal(result.urgent, false)
+    assert.ok(!/Unread|Auth|Decision/.test(result.summary))
+    capture(s, 51)
+    merge(s, [stale])
+    assert.equal(s.watches?.length, 0)
+    assert.equal(s.mirror!.sessionPrefs[bindingKey(binding)].state, 'ignore')
+  }
+  apply(a, { kind: 'watch', binding }, [next], 60)
+  capture(a, 60)
+  merge(b, [a.mirror!])
+  assert.equal(b.watches?.length, 1)
+})
+
+test('Late replica keys normalize before rebuilding watches and retain newer removals', () => {
+  const peer = migrate(initialState(), 'B')
+  const transient = migrate(archive, 'restart')
+  const planned = { ...binding, runtimeId: 'restart', chatId: 'two' }
+  apply(transient, { kind: 'plan', binding: planned }, [{ ...chat, ...planned }], 8)
+  capture(transient, 9)
+  peer.runtimeAliases = { restart: 'A' }
+  merge(peer, [transient.mirror!])
+  assert.equal(peer.tasks[0].binding?.runtimeId, 'A')
+  assert.equal(peer.watches?.[0].runtimeId, 'A')
+  assert.equal(peer.reads?.[bindingKey(binding)], 'response')
+  apply(peer, { kind: 'dismiss', binding }, [chat], 10)
+  capture(peer, 10)
+  merge(peer, [transient.mirror!])
+  assert.equal(peer.watches?.length, 0)
+  assert.equal(Object.keys(peer.mirror!.sessionPrefs).length, 1)
+})
+
+test('Passive reads and titles cannot advance task clocks or revive a concurrent Ignore', () => {
+  for (const editNotes of [false, true]) {
+    const a = migrate(initialState(), 'A')
+    const b = migrate(initialState(), 'B')
+    apply(a, { kind: 'pin', binding }, [chat], 10)
+    capture(a, 10)
+    const id = a.tasks[0].id
+    merge(b, [a.mirror!])
+    apply(a, { kind: 'dismiss', binding }, [chat], 20)
+    capture(a, 20)
+    const fresh = { ...chat, title: 'Updated', replySignature: 'new', permissionBlocked: true }
+    apply(b, { kind: 'read-session', binding }, [fresh], 30)
+    evaluate(b, [fresh], 30)
+    capture(b, 30)
+    assert.deepEqual(b.mirror!.tasksById[id].hlc, [10, 0, 'A'])
+    assert.deepEqual(b.mirror!.readState[bindingKey(binding)].hlc, [30, 0, 'B'])
+    if (editNotes) {
+      apply(b, { kind: 'edit', id, edit: { notes: 'retain me' } }, [fresh], 40)
+      capture(b, 40)
+    }
+    const pair = [decode(encode(a.mirror!, 'A'), 'slot-A')!, decode(encode(b.mirror!, 'B'), 'slot-B')!]
+    for (const state of [a, b]) {
+      merge(state, pair)
+      assert.equal(state.tasks[0].binding, undefined)
+      if (editNotes) assert.equal(state.tasks[0].notes, 'retain me')
+      assert.deepEqual(evaluate(state, [fresh], 50).notices, [])
+      assert.equal(capture(state, 50), false)
+    }
+    apply(a, { kind: 'edit', id, edit: { binding } }, [fresh], 60)
+    capture(a, 60)
+    merge(b, [a.mirror!])
+    assert.deepEqual(b.tasks[0].binding, binding)
+  }
+})
+
+test('An offline intermediate startup survives a second restart without a slot write', async () => {
+  const { run, trees } = fakeRepo()
+  const second = resume(migrate(initialState(), 'A'), 'A2')
+  const third = resume(JSON.parse(JSON.stringify(second)), 'A3')
+  const b = migrate(initialState(), 'B')
+  const transient = { ...chat, runtimeId: 'A2' }
+  apply(b, { kind: 'watch', binding: transient }, [transient], 5)
+  capture(b, 5)
+  merge(third, [b.mirror!])
+  assert.equal(third.watches![0].runtimeId, 'A')
+  const slot = await slots(run, 'A', false)
+  await slot.save(third.mirror!, 'A3', third.knownLocalRuntimeIds)
+  const incoming = await slots(run, 'B', false)
+  assert.equal(incoming.writers.get('A2'), 'A')
+  assert.equal(incoming.writers.get('A3'), 'A')
+  reconcileHosts(b, [], incoming.writers)
+  merge(b, incoming.peers)
+  assert.deepEqual(b.watches, third.watches)
+  assert.equal(trees.length, 2)
+})
+
+test('A missing installation ID preserves Sessions and migrates legacy mirror selectors', () => {
+  for (const targetEnvId of ['paired', 'stable', 'A2']) {
+    const s = migrate(initialState(), 'B')
+    const host = { id: 'paired', name: 'Host', runtimeId: 'A2', installationId: 'stable' }
+    reconcileHosts(s, [host])
+    apply(s, { kind: 'environment', id: host.id, enabled: true }, [], 1)
+    s.syncConfig = { mode: 'client', targetEnvId, targetRuntimeId: 'A2' }
+    const [current] = reconcileHosts(s, [{ ...host, installationId: undefined, runtimeId: 'A3' }])
+    assert.equal(current.runtimeId, 'A2')
+    assert.equal(s.environments!.paired.enabled, true)
+    assert.equal(s.environments!.paired.installationId, 'stable')
+    assert.deepEqual(s.environments!.paired.seenRuntimeIds, ['A2', 'A3'])
+    assert.equal(s.syncConfig.targetEnvId, 'paired')
+    assert.equal(s.syncConfig.targetRuntimeId, 'A2')
+  }
+})
+
+test('A stale A2 slot reconciles A3 discovery, cached watches and live remote routing', async () => {
+  const { run, trees } = fakeRepo()
+  trees[1].comment = encode(migrate(initialState(), 'A').mirror!, 'A', 'A2')
+  const b = migrate(initialState(), 'B')
+  const provisional = { ...chat, runtimeId: 'A2' }
+  apply(b, { kind: 'watch', binding: provisional }, [provisional], 10)
+  capture(b, 10)
+  b.environments = { paired: { enabled: true, runtimeId: 'A2', installationId: 'stable' } }
+  b.syncConfig = { mode: 'client', targetEnvId: 'A2', targetRuntimeId: 'A2' }
+  const calls: string[][] = []
+  const raw: Run = async (args) => {
+    calls.push(args)
+    if (args[0] === 'status') return { runtime: { runtimeId: 'B2' } }
+    if (args[0] === 'environment') return { environments: [{ id: 'paired', runtimeId: 'A3' }] }
+    if (args[0] === 'repo' || (args[0] === 'worktree' && args[1] !== 'ps')) {
+      await new Promise((resolve) => setTimeout(resolve, 3))
+      return run(args)
+    }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[0] === 'agent') return { agents: [], entries: [] }
+    if (args[1] === 'list') return { bots: args.includes('paired') ? [{ name: 'Studio' }] : [] }
+    if (args[1] === 'chats') return { chats: [{ id: 'one', title: 'Review' }] }
+    return { items: [] }
+  }
+  const host = mockHost({ storage: { hub: JSON.parse(JSON.stringify(b)) } })
+  const w = await mountWorker({ default: (api) => start(api, raw, undefined, true), deactivate }, { host })
+  try {
+    for (let i = 0; i < 50 && (await w.request('hub.get')).hosts?.[0]?.runtimeId !== 'A'; i++)
+      await new Promise((resolve) => setTimeout(resolve, 4))
+    const s = await w.request('hub.get')
+    assert.equal(s.syncConfig?.targetEnvId, 'paired')
+    assert.equal(s.syncConfig?.targetRuntimeId, 'A')
+    assert.equal(s.hosts?.[0].enabled, true)
+    assert.deepEqual(s.sessions.map(bindingKey), [bindingKey(binding)])
+    assert.deepEqual(s.watches?.map(bindingKey), [bindingKey(binding)])
+    await w.request('hub.read', provisional)
+    await w.request('hub.read', binding)
+    assert.equal(calls.filter((args) => args[1] === 'read' && args.includes('paired')).length, 2)
+  } finally {
+    await w.deactivate()
+  }
+})
+
+test('Legacy task clocks survive a passive refresh and a newer removal from an unaware peer', () => {
+  const a = migrate(initialState(), 'A')
+  const b = migrate(initialState(), 'B')
+  apply(a, { kind: 'plan', binding }, [chat], 10)
+  capture(a, 10)
+  const id = a.tasks[0].id
+  const row = a.mirror!.tasksById[id]
+  if ('bindingHlc' in row) delete row.bindingHlc
+  const legacy = decode(encode(a.mirror!, 'A'), 'slot-A')!
+  merge(a, [legacy])
+  apply(a, { kind: 'read-session', binding }, [{ ...chat, replySignature: 'new' }], 30)
+  capture(a, 30)
+  assert.deepEqual(a.mirror!.tasksById[id].hlc, [10, 0, 'A'])
+  apply(b, { kind: 'dismiss', binding }, [chat], 20)
+  capture(b, 20)
+  merge(a, [b.mirror!])
+  assert.equal(a.tasks[0].binding, undefined)
+  merge(b, [decode(encode(a.mirror!, 'A'), 'slot-A')!, legacy])
+  assert.equal(b.tasks[0].binding, undefined)
+  assert.equal(b.tasks.length, 1)
+})
+
+test('A confirmed replacement must not inherit access to the old installation', () => {
+  const state = migrate(initialState(), 'B')
+  state.environments = { paired: { runtimeId: 'A', installationId: 'old', enabled: true } }
+  state.syncConfig = { mode: 'client', targetEnvId: 'paired', targetRuntimeId: 'A' }
+  const [host] = reconcileHosts(state, [
+    { id: 'paired', runtimeId: 'C', installationId: 'other', name: 'Host' }
+  ])
+  assert.equal(host.runtimeId, 'C')
+  assert.equal(state.environments.paired.enabled, false)
+  assert.equal(state.syncConfig.mode, 'off')
+})
+
+test('Migrating a legacy mirror selector preserves the previous offline pin in the same pass', () => {
+  const s = migrate(initialState(), 'B')
+  const old = { ...chat, runtimeId: 'A1' }
+  apply(s, { kind: 'watch', binding: old }, [old], 10)
+  apply(s, { kind: 'toggle-pin', binding: old }, [old], 11)
+  capture(s, 11)
+  s.environments = { paired: { enabled: true, runtimeId: 'A2' } }
+  s.syncConfig = { mode: 'client', targetEnvId: 'A1', targetRuntimeId: 'A2' }
+  const [h] = reconcileHosts(s, [{ id: 'paired', runtimeId: 'A2', name: 'Host' }])
+  merge(s, [])
+  assert.equal(s.syncConfig.targetEnvId, 'paired')
+  assert.ok(s.environments.paired.seenRuntimeIds?.includes('A1'))
+  assert.equal(s.watches?.[0].pinned, true)
+  assert.equal(s.watches?.[0].runtimeId, h.runtimeId)
+  assert.equal(s.runtimeAliases?.A1, 'A2')
+})
+
+test('Create and rebind clear Ignore, and later normal records never unlink pinned tasks', () => {
+  for (const create of [true, false]) {
+    const s = migrate(initialState(), 'A')
+    const k = bindingKey(binding)
+    apply(s, { kind: 'dismiss', binding }, [chat], 10)
+    capture(s, 10)
+    apply(s, { kind: 'create', edit: { title: 'Keep', binding: create ? binding : undefined } }, [chat], 20)
+    if (!create)
+      apply(s, { kind: 'edit', id: s.tasks[0].id, edit: { binding } }, [chat], 21)
+    assert.equal(s.dismissedAutoSignatures?.[k], undefined)
+    assert.equal(s.ignoredAtActivityMs?.[k], undefined)
+    capture(s, 22)
+    assert.equal(s.mirror!.sessionPrefs[k].state, 'normal')
+    for (const pinned of [true, false]) {
+      apply(s, { kind: 'toggle-pin', binding }, [chat], pinned ? 30 : 50)
+      capture(s, pinned ? 30 : 50)
+      const peer = migrate(initialState(), 'B')
+      peer.mirror!.sessionPrefs[k] = { state: 'normal', pinned, hlc: [pinned ? 40 : 60, 0, 'B'] }
+      merge(s, [peer.mirror!])
+      assert.deepEqual(s.tasks[0].binding, binding)
+      assert.equal(s.tasks[0].pinned, pinned)
+    }
+  }
+})
+
+test('Alias merge deduplicates local approvals and nested decision keys', () => {
+  const s = migrate(initialState(), 'B')
+  const keys = [bindingKey(binding), bindingKey({ ...binding, runtimeId: 'A2' })]
+  s.authNotified = keys
+  s.sent = keys.map((key) => JSON.stringify([key, 'done']))
+  s.runtimeAliases = { A2: 'A' }
+  merge(s, [])
+  assert.deepEqual(s.authNotified, [keys[0]])
+  assert.deepEqual(s.sent, [JSON.stringify([keys[0], 'done'])])
+})
+
+test('Old card requests during a delayed alias write use the committed route and receipts', async () => {
+  const { run, trees } = fakeRepo()
+  trees[1].comment = encode(migrate(initialState(), 'A').mirror!, 'A', 'A2')
+  const b = migrate(initialState(), 'B')
+  const provisional = { ...binding, runtimeId: 'A2' }
+  apply(b, { kind: 'watch', binding: provisional }, [{ ...chat, ...provisional }], 10)
+  capture(b, 10)
+  b.sent = [JSON.stringify([bindingKey(provisional), 'done'])]
+  b.environments = { paired: { enabled: true, runtimeId: 'A2' } }
+  b.syncConfig = { mode: 'client', targetEnvId: 'paired', targetRuntimeId: 'A2' }
+  let startMerge!: () => void, release!: () => void, writing = false
+  const gate = new Promise<void>((resolve) => { startMerge = resolve })
+  const disk = new Promise<void>((resolve) => { release = resolve })
+  const calls: string[][] = []
+  const raw: Run = async (args) => {
+    calls.push(args)
+    if (args[0] === 'status') return { runtime: { runtimeId: 'B' } }
+    if (args[0] === 'environment') return { environments: [{ id: 'paired', runtimeId: 'A2' }] }
+    if (args[0] === 'repo' || (args[0] === 'worktree' && args[1] !== 'ps')) {
+      await gate
+      return run(args)
+    }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[0] === 'agent') return { agents: [{ orcaSessionId: 'one', state: 'waiting' }], entries: [] }
+    if (args[1] === 'list') return { bots: args.includes('paired') ? [{ name: 'Studio' }] : [] }
+    if (args[1] === 'chats') return { chats: [{ id: 'one', title: 'Review' }] }
+    return { items: [] }
+  }
+  const host = mockHost({ storage: { hub: JSON.parse(JSON.stringify(b)) } })
+  const w = await mountWorker({
+    default: (api) => start({
+      ...api,
+      storage: {
+        ...api.storage,
+        set: async (key, value) => {
+          if (key === 'hub' && (value as State).runtimeAliases?.A2 === 'A') {
+            writing = true
+            await disk
+          }
+          return api.storage.set(key, value)
+        }
+      }
+    }, raw, undefined, true),
+    deactivate
+  }, { host })
+  try {
+    const notices = () => host.calls.filter((x) => x.method === 'notifications.show').length
+    for (let i = 0; i < 50 && !notices(); i++) await new Promise((r) => setTimeout(r, 3))
+    assert.equal(notices(), 1)
+    startMerge()
+    for (let i = 0; i < 50 && !writing; i++) await new Promise((r) => setTimeout(r, 3))
+    assert.ok(writing)
+    const requests = Promise.all([
+      w.request('hub.read', provisional),
+      w.request('hub.act', { kind: 'toggle-pin', binding: provisional }),
+      w.request('hub.act', { kind: 'decide', binding: provisional, choices: [], eventId: 'done', note: 'duplicate' }),
+      w.request('hub.act', { kind: 'reply-session', binding: provisional, text: 'once' })
+    ])
+    await new Promise((r) => setTimeout(r, 3))
+    release()
+    await requests
+    const s = await w.request('hub.get')
+    assert.equal(s.watches?.[0].pinned, true)
+    assert.equal(s.watches?.[0].runtimeId, 'A')
+    assert.deepEqual(s.sent, [JSON.stringify([bindingKey(binding), 'done'])])
+    assert.equal(notices(), 1)
+    for (const command of ['read', 'send'])
+      assert.equal(calls.filter((args) => args[1] === command && args.includes('paired')).length, 1)
+  } finally {
+    startMerge()
+    release()
+    await w.deactivate()
+  }
+})
+
+test('Three legacy slots converge to two machines and Ignore survives repeated imports', async () => {
+  const { run, trees } = fakeRepo()
+  const legacy = { ...chat, runtimeId: 'A1' }
+  const live = { ...chat, runtimeId: 'A2' }
+  const first = migrate(initialState(), 'A1')
+  apply(first, { kind: 'create', edit: { title: 'Only in A1' } }, [], 1)
+  apply(first, { kind: 'watch', binding: legacy }, [legacy], 1)
+  apply(first, { kind: 'read-session', binding: legacy }, [legacy], 1)
+  capture(first, 1)
+  const second = migrate(initialState(), 'A2')
+  const oldClient = migrate(initialState(), 'B1')
+  apply(oldClient, { kind: 'watch', binding: legacy }, [legacy], 10)
+  apply(oldClient, { kind: 'toggle-pin', binding: legacy }, [legacy], 11)
+  apply(oldClient, { kind: 'read-session', binding: legacy }, [legacy], 12)
+  capture(oldClient, 13)
+  oldClient.environments = { paired: { enabled: true, runtimeId: 'A1', installationId: 'same' } }
+  trees.splice(1, 1, ...[first, second, oldClient].map((s) => ({
+    id: s.localRuntimeId!, branch: 'slot-' + s.localRuntimeId!, isMainWorktree: false,
+    comment: encode(s.mirror!, s.localRuntimeId!)
+  })))
+  const a = resume(second, 'A2')
+  const b = resume(oldClient, 'B1')
+  assert.ok(a.machineId && b.machineId && a.machineId !== b.machineId)
+  assert.equal(resume(JSON.parse(JSON.stringify(a)), 'A3').machineId, a.machineId)
+  a.knownWriterIds = ['A1', 'A2', 'B1']
+  const host = { id: 'paired', runtimeId: 'A2', installationId: 'same', name: 'Host' }
+  reconcileHosts(b, [host])
+  async function sync(s: State, hub: boolean, transport = run) {
+    const writer = s.localRuntimeId!
+    const slot = await readSlots(transport, writer, hub, 'repo', s)
+    reconcileHosts(s, hub ? [] : [host], slot.writers)
+    merge(s, slot.peers)
+    assert.ok(await slot.save(s.mirror!, writer, s.knownLocalRuntimeIds, s.environments))
+    return slot.count
+  }
+  assert.equal(await sync(b, false), 3)
+  const unmerged = await readSlots(run, 'A2', true, 'repo', a)
+  let premature = false
+  try {
+    await unmerged.save(a.mirror!, 'A2', a.knownLocalRuntimeIds)
+  } catch (error) {
+    premature = error instanceof Error && error.message === 'Legacy slot not merged'
+  }
+  assert.ok(premature)
+  assert.equal(unmerged.count, 3)
+  const failed: Run = async (args) => {
+    if (args[1] === 'set') throw Error('disk full')
+    return run(args)
+  }
+  let rejected = false
+  try { await sync(a, true, failed) } catch { rejected = true }
+  assert.ok(rejected)
+  assert.equal((await readSlots(run, 'A2', true, 'repo', a)).count, 3)
+  assert.equal(await sync(a, true), 2)
+  assert.equal(JSON.parse(trees[2].comment).machineId, a.machineId)
+  assert.equal(JSON.parse(trees[3].comment).machineId, b.machineId)
+  const next = await readSlots(run, 'B1', false, 'repo', b)
+  assert.equal(next.count, 2)
+  assert.equal(next.peers.length, 2)
+  assert.equal(next.writers.get('A1'), 'A2')
+  for (const s of [a, b]) {
+    assert.equal(s.tasks[0].title, 'Only in A1')
+    const rows = activeRows({ ...s, sessions: [live], now: 14 })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].c.runtimeId, 'A2')
+    assert.equal(rows[0].pinned, true)
+    assert.ok(!rows[0].c.envOffline)
+    assert.deepEqual(s.reads, { [bindingKey(live)]: 'response' })
+    assert.equal(s.mirror!.sessionPrefs[bindingKey(legacy)], undefined)
+  }
+  apply(a, { kind: 'dismiss', binding: live }, [live], 20)
+  capture(a, 20)
+  for (const s of [a, b, a, b]) {
+    assert.equal(await sync(s, s === a), 2)
+    assert.deepEqual(activeRows({ ...s, sessions: [live], now: 30 }), [])
+  }
+  // A late legacy write must be merged before the new checksum can be retired.
+  apply(first, { kind: 'create', edit: { title: 'Late edit' } }, [], 40)
+  capture(first, 40)
+  trees[1].comment = encode(first.mirror!, 'A1')
+  assert.equal(await sync(a, true), 2)
+  assert.ok(a.tasks.some((t) => t.title === 'Late edit'))
+})
+
+test('Local history retires legacy data but cannot retire a distinct identified machine', async () => {
+  for (const identified of [true, false]) {
+    const { run, trees } = fakeRepo()
+    const a = resume(initialState(), 'A2')
+    a.knownLocalRuntimeIds = ['A', 'A2']
+    if (identified) trees[1].comment = encode(migrate(initialState(), 'A').mirror!, 'A',
+      'A', ['A'], undefined, { machineId: 'separate' })
+    trees.push({ id: 'A2', branch: 'slot-A2', isMainWorktree: false, comment: encode(a.mirror!, 'A2') })
+    const slot = await readSlots(run, 'A2', true, 'repo', a)
+    reconcileHosts(a, [], slot.writers)
+    merge(a, slot.peers)
+    await slot.save(a.mirror!, 'A2', a.knownLocalRuntimeIds)
+    assert.equal(slot.count, identified ? 2 : 1)
+    assert.equal(a.runtimeAliases?.A, identified ? undefined : 'A2')
+  }
+})
+
+test('Upgrade conveys a paired host’s pre-upgrade pin to a writer that never saw A1', async () => {
+  const { run, trees } = fakeRepo()
+  const a = resume(initialState(), 'A2')
+  const b = migrate(initialState(), 'B')
+  const legacy = { ...chat, runtimeId: 'A1' }
+  const current = { ...binding, runtimeId: 'A2' }
+  const planned = { ...legacy, chatId: 'planned' }
+  apply(b, { kind: 'watch', binding: legacy }, [legacy], 10)
+  apply(b, { kind: 'toggle-pin', binding: legacy }, [legacy], 11)
+  apply(b, { kind: 'read-session', binding: legacy }, [legacy], 12)
+  apply(b, { kind: 'plan', binding: planned }, [planned], 13)
+  capture(b, 13)
+  b.environments = { paired: { enabled: true, runtimeId: 'A1', installationId: 'same' } }
+  trees[1] = { id: 'A2', branch: 'slot-A2', isMainWorktree: false, comment: encode(a.mirror!, 'A2') }
+  trees.push({ id: 'B', branch: 'slot-B', isMainWorktree: false, comment: encode(b.mirror!, 'B') })
+  const old = decode(trees[2].comment, 'slot-B')!
+  // A2 has already read the old B slot, but only B can prove the pairing.
+  merge(a, [old])
+  const source = await slots(run, 'B', false)
+  reconcileHosts(b, [{ id: 'paired', runtimeId: 'A2', installationId: 'same', name: 'Host' }], source.writers)
+  merge(b, source.peers)
+  assert.deepEqual(b.mirror!.sessionPrefs[bindingKey(current)].hlc, [13, 0, 'B'])
+  assert.ok(await source.save(b.mirror!, 'B', ['B'], b.environments))
+  const incoming = await slots(run, 'A2', false)
+  assert.equal(incoming.writers.get('A1'), 'A2')
+  reconcileHosts(a, [], incoming.writers)
+  merge(a, incoming.peers)
+  for (const s of [a, b]) {
+    assert.deepEqual(s.watches?.map(bindingKey), [bindingKey(current)])
+    assert.equal(s.watches?.[0].pinned, true)
+    assert.deepEqual(s.reads, { [bindingKey(current)]: 'response' })
+    assert.equal(s.tasks[0].binding?.runtimeId, 'A2')
+    assert.equal(s.mirror!.sessionPrefs[bindingKey(legacy)], undefined)
+  }
+  // A late, equal-clock row must not displace the canonical key or its value.
+  old.sessionPrefs[bindingKey(legacy)].pinned = false
+  old.readState[bindingKey(legacy)].readSignature = 'obsolete'
+  merge(a, [old])
+  assert.equal(a.watches?.[0].pinned, true)
+  assert.deepEqual(a.reads, b.reads)
+})
+
+test('Neither paired claims nor overlapping histories can collapse independent slots', async () => {
+  const { run, trees } = fakeRepo()
+  const state = migrate(initialState(), 'C')
+  trees.push({
+    id: 'B', branch: 'slot-B', isMainWorktree: false,
+    comment: encode(state.mirror!, 'B', 'B', ['A'], [['A', 'B', 'orphan'], ['A', 'conflict']])
+  })
+  trees.push({
+    id: 'C', branch: 'slot-C', isMainWorktree: false,
+    comment: encode(state.mirror!, 'C', 'C', [], [['B', 'conflict'], ['A', '--bad']])
+  })
+  state.runtimeAliases = { A: 'B' }
+  state.environments = { paired: { runtimeId: 'A', enabled: true, seenRuntimeIds: ['A', 'B'] } }
+  for (const order of [false, true]) {
+    if (order) trees.reverse()
+    const { writers } = await slots(run, 'C', false)
+    assert.equal(writers.get('A'), 'A')
+    assert.equal(writers.get('B'), 'B')
+    assert.ok(!writers.has('orphan') && !writers.has('conflict') && !writers.has('--bad'))
+    reconcileHosts(state, [], writers)
+    reconcileHosts(state, [])
+    assert.deepEqual(state.runtimeAliases, {})
+  }
+})
+
+test('Local startup before the paired scan cannot re-notify an unresolved remote approval', async () => {
+  const s = migrate(archive, 'A')
+  apply(s, { kind: 'watch', binding: other }, [{ ...chat, ...other }], 10)
+  capture(s, 10)
+  s.environments = { paired: { enabled: true, runtimeId: 'B' } }
+  s.authNotified = [bindingKey(other)]
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const raw: Run = async (args) => {
+    const remote = args.includes('paired')
+    if (args[0] === 'status') return { runtime: { runtimeId: 'A2' } }
+    if (args[0] === 'environment') return { environments: [{ id: 'paired', runtimeId: 'B' }] }
+    if (remote) await gate
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[0] === 'agent') return { agents: [{ orcaSessionId: 'one', state: 'blocked' }] }
+    if (args[1] === 'list') return { bots: [{ name: 'Studio' }] }
+    if (args[1] === 'chats') return { chats: [{ id: 'one', title: 'Review' }] }
+    return { items: [] }
+  }
+  const host = mockHost({ storage: { hub: JSON.parse(JSON.stringify(s)) } })
+  const w = await mountWorker({ default: (api) => start(api, raw, undefined, true), deactivate }, { host })
+  try {
+    const notices = () => host.calls.filter((x) => x.method === 'notifications.show').length
+    for (let i = 0; i < 50 && !notices(); i++) await new Promise((r) => setTimeout(r, 3))
+    assert.equal(notices(), 1)
+    assert.ok((host.data().storage.hub as State).authNotified?.includes(bindingKey(other)))
+    release()
+    for (let i = 0; i < 50 && (await w.request('hub.get')).sessions.length < 2; i++)
+      await new Promise((r) => setTimeout(r, 3))
+    assert.equal((await w.request('hub.get')).sessions.filter((x) => x.permissionBlocked).length, 2)
+    assert.equal(notices(), 1)
+  } finally {
+    release()
+    await w.deactivate()
+  }
+})
+
+test('Only a live clear or removal ends the approval notification cycle', () => {
+  const s = migrate(archive, 'A')
+  const blocked = { ...chat, permissionBlocked: true }
+  assert.equal(evaluate(s, [blocked], 1).notices.length, 1)
+  for (const sample of [[], [{ ...chat, stale: true }], [{ ...chat, envOffline: true }], [blocked]]) {
+    assert.equal(evaluate(s, sample, 2).notices.length, 0)
+    assert.deepEqual(s.authNotified, [bindingKey(chat)])
+  }
+  evaluate(s, [chat], 3)
+  assert.equal(s.authNotified, undefined)
+  assert.equal(evaluate(s, [blocked], 4).notices.length, 1)
+  apply(s, { kind: 'dismiss', binding }, [], 5)
+  evaluate(s, [], 6)
+  assert.equal(s.authNotified, undefined)
+})
+
+test('Conflicting machine claims keep a legacy slot active in either traversal order', async () => {
+  for (const reverse of [false, true]) {
+    const { run, trees } = fakeRepo()
+    const hub = resume(initialState(), 'H')
+    const legacy = migrate(archive, 'A1')
+    trees[1] = {
+      id: 'A1', branch: 'slot-A1', isMainWorktree: false, comment: encode(legacy.mirror!, 'A1')
+    }
+    for (const id of ['A2', 'B2', 'H']) {
+      const meta = id === 'H'
+        ? { machineId: hub.machineId }
+        : { machineId: 'machine-' + id, verifiedHistories: [['A1', id]] }
+      trees.push({
+        id, branch: 'slot-' + id, isMainWorktree: false,
+        comment: encode(migrate(initialState(), id).mirror!, id, id, [id], undefined, meta)
+      })
+    }
+    if (reverse) trees.reverse()
+    const slot = await readSlots(run, 'H', true, 'repo', hub)
+    assert.equal(slot.writers.get('A1'), 'A1')
+    reconcileHosts(hub, [], slot.writers)
+    merge(hub, slot.peers)
+    assert.equal(hub.watches?.[0].runtimeId, 'A1')
+    assert.ok(await slot.save(hub.mirror!, 'H', ['H']))
+    assert.equal(slot.count, 4)
+    const after = await readSlots(run, 'H', true, 'repo', hub)
+    assert.equal(after.count, 4)
+    assert.equal(after.writers.get('A1'), 'A1')
   }
 })

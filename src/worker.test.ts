@@ -46,7 +46,7 @@ test('手动任务持久化、排序、换桶、绑定及完成与删除', async
   await w.deactivate()
 })
 
-test('关注幂等、跨等级未读、到期去重和超时一次催办', () => {
+test('关注幂等、跨等级未读、到期静默和超时一次催办', () => {
   for (const priority of priorities) {
     const s = initialState()
     for (let i = 0; i < 2; i++) apply(s, { kind: 'pin', binding }, [c], 0)
@@ -69,8 +69,8 @@ test('关注幂等、跨等级未读、到期去重和超时一次催办', () =>
     assert.equal(evaluate(s, [q], 3900002).notices.length, 0)
     t.targetAt = 4000000
     t.reminderAt = 5000000
-    assert.equal(evaluate(s, [reply], 4000000).notices.length, priority === 'P3' ? 0 : 1)
-    assert.equal(evaluate(s, [reply], 5000000).notices.length, 1)
+    assert.equal(evaluate(s, [reply], 4000000).notices.length, 0)
+    assert.equal(evaluate(s, [reply], 5000000).notices.length, 0)
     assert.equal(evaluate(s, [reply], 6000000).notices.length, 0)
     s.rules[priority].enabled = false
     t.reminderAt = 6000001
@@ -146,7 +146,7 @@ test('跳转以独立参数执行，按开关跟随', async () => {
   }
 })
 
-test('并发刷新共享查询，状态栏与到期通知写入模拟宿主', async () => {
+test('并发刷新共享查询，状态栏更新且旧提醒静默', async () => {
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
     release = resolve
@@ -177,7 +177,7 @@ test('并发刷新共享查询，状态栏与到期通知写入模拟宿主', as
     assert.equal(lists, 1)
     await w.request('hub.act', { kind: 'create', edit: { title: '回看', reminderAt: 1 } })
     assert.ok(host.calls.some((x) => x.method === 'statusBar.update'))
-    assert.equal(host.calls.filter((x) => x.method === 'notifications.show').length, 1)
+    assert.equal(host.calls.filter((x) => x.method === 'notifications.show').length, 0)
     assert.deepEqual(w.refusals, [])
   } finally {
     await w.deactivate()
@@ -395,7 +395,7 @@ test('盯盘、忽略签名和计划升级互相独立', () => {
     Object.assign(chat, change)
     chat.lastActivityAt++
     evaluate(state, [chat], 4)
-    assert.equal(Object.keys(state.dismissedAutoSignatures!).length, 0)
+    assert.equal(Object.keys(state.dismissedAutoSignatures!).length, 1)
   }
   for (const kind of ['watch', 'plan', 'plan'] as const) apply(state, { kind, binding }, [chat], 5)
   assert.equal(state.tasks.length, 1)
@@ -478,7 +478,7 @@ test('语言同步状态栏与提醒', async () => {
     await w.request('hub.act', { kind: 'language', language: 'en' })
     await w.request('hub.act', { kind: 'create', edit: { title: 'Test', targetAt: 1 } })
     assert.ok(JSON.stringify(host.calls).includes('Today'))
-    assert.ok(JSON.stringify(host.calls).includes('Target due'))
+    assert.ok(!JSON.stringify(host.calls).includes('Target due'))
   } finally {
     await w.deactivate()
   }
@@ -656,6 +656,8 @@ test('模拟 execFile 关联 Bot 主工作区，最后一条已读才清侧栏�
   )
   try {
     const second = { botName: bot, chatId: 'second' }
+    await w.request('hub.act', { kind: 'watch', binding })
+    await w.request('hub.act', { kind: 'watch', binding: second })
     const first = await w.request('hub.act', { kind: 'toggle-unread', binding })
     assert.ok(first.summary.includes('Unread 1'))
     assert.equal(writes.length, 0)
@@ -750,7 +752,10 @@ test('blocked 与 waiting 按会话匹配，授权通知每周期一次并汇总
   try {
     const refresh = () => w.request('hub.act', { kind: 'refresh' })
     const s = await refresh()
-    assert.match(s.summary, /◆ Auth 1/)
+    assert.ok(!s.summary.includes('Auth'))
+    assert.equal(host.calls.filter((x) => x.method === 'notifications.show').length, 0)
+    const watched = await w.request('hub.act', { kind: 'watch', binding })
+    assert.match(watched.summary, /◆ Auth 1/)
     assert.equal(s.sessions.filter((x) => x.permissionBlocked).length, 1)
     assert.equal(s.sessions.find((x) => x.permissionBlocked)?.toolName, 'Shell')
     await refresh()
@@ -795,11 +800,12 @@ test('工作区权限标记优先匹配具体会话，agent list 失败仍可更
   )
 })
 
-test('介入标记随置顶、已读、决策回执、授权和独立任务到期变化', () => {
+test('介入标记随置顶、已读、决策回执、授权变化，独立任务到期静默', () => {
   const s = initialState()
   const session: Session = { ...c, running: true }
   const urgent = () => evaluate(s, [session], 100).urgent
   assert.equal(urgent(), false)
+  apply(s, { kind: 'watch', binding }, [session], 100)
   apply(s, { kind: 'toggle-pin', binding }, [session], 100)
   assert.equal(urgent(), true)
   apply(s, { kind: 'read-session', binding }, [session], 100)
@@ -815,7 +821,7 @@ test('介入标记随置顶、已读、决策回执、授权和独立任务到�
   delete session.permissionBlocked
   assert.equal(urgent(), false)
   apply(s, { kind: 'create', edit: { title: '提醒', priority: 'P3', reminderAt: 100 } }, [], 100)
-  assert.equal(urgent(), true)
+  assert.equal(urgent(), false)
   s.tasks[0].done = true
   assert.equal(urgent(), false)
 })
@@ -1045,13 +1051,13 @@ test('按点击时的序列交换，忽略后台活动变化，隐藏任务保�
 test('旧存档补齐排期和智能默认值，语言变更与 worker 重启保留视图偏好', async () => {
   const host = mockHost({ storage: { checkSessions: [], hub: { ...initialState(), settings: { language: 'zh' } } } })
   const w = await mountWorker(main, { host })
-  assert.deepEqual((await w.request('hub.get')).settings, { language: 'zh', taskGroup: 'schedule', taskSort: 'smart' })
+  assert.deepEqual((await w.request('hub.get')).settings, { workStartHour:14,workEndHour:22,language: 'zh', taskGroup: 'schedule', taskSort: 'smart' })
   await w.request('hub.act', { kind: 'task-group', mode: 'priority' })
   await w.request('hub.act', { kind: 'task-sort', mode: 'manual' })
   await w.request('hub.act', { kind: 'language', language: 'en' })
   await w.deactivate()
   const restored = await mountWorker(main, { host: mockHost({ storage: JSON.parse(JSON.stringify(host.data().storage)) }) })
-  assert.deepEqual((await restored.request('hub.get')).settings, { language: 'en', taskGroup: 'priority', taskSort: 'manual' })
+  assert.deepEqual((await restored.request('hub.get')).settings, { workStartHour:14,workEndHour:22,language: 'en', taskGroup: 'priority', taskSort: 'manual' })
   await restored.deactivate()
 })
 
@@ -1090,4 +1096,46 @@ test('优先级分组先校验所有可见组，再一次性固化点击时的�
   move([d.id, c.id])
   assert.deepEqual(hub.tasks.map(t => t.order), [2, 1, 4, 3, 5])
   assert.equal(hub.settings?.taskSort, 'manual')
+})
+
+test('A shared permission badge cannot implicate a watched sibling', async () => {
+  for (const state of ['waiting', 'blocked', 'permission', 'idle']) {
+    const { sessions } = await syncSessions(async (args) => {
+      if (args[0] === 'worktree')
+        return { worktrees: [{ bot: c.botName, worktreeId: 'home', sidebarStatus: 'permission' }] }
+      if (args[0] === 'agent')
+        return { agents: [{ orcaSessionId: 'other', worktreeId: 'home', state }] }
+      if (args[1] === 'list') return { bots: [{ name: c.botName }] }
+      if (args[1] === 'chats') return { chats: [{ id: c.chatId }, { id: 'other' }] }
+      return { items: [] }
+    }, [])
+    const hub = initialState()
+    apply(hub, { kind: 'watch', binding }, sessions, 1)
+    assert.deepEqual(sessions.filter((x) => x.permissionBlocked).map((x) => x.chatId),
+      state === 'idle' ? [] : ['other'])
+    const result = evaluate(hub, sessions, 2)
+    assert.deepEqual(result.notices, [])
+    assert.ok(!result.summary.includes('Auth'))
+  }
+})
+
+test('An idle named main agent does not own a shared folder permission badge', async () => {
+  for (const sibling of [true, false]) {
+    const { sessions } = await syncSessions(async (args) => {
+      if (args[0] === 'worktree') return { worktrees: [{
+        bot: c.botName, worktreeId: 'home', sidebarStatus: 'permission',
+        mainAgent: { orcaSessionId: c.chatId, state: 'idle' }
+      }] }
+      if (args[0] === 'agent') return { agents: sibling
+        ? [{ orcaSessionId: 'other', worktreeId: 'home', state: 'blocked' }] : [] }
+      if (args[1] === 'list') return { bots: [{ name: c.botName }] }
+      if (args[1] === 'chats') return { chats: [{ id: c.chatId }, { id: 'other' }] }
+      return { items: [] }
+    }, [])
+    const hub = initialState()
+    apply(hub, { kind: 'watch', binding }, sessions, 10)
+    assert.deepEqual(sessions.filter((x) => x.permissionBlocked).map((x) => x.chatId),
+      sibling ? ['other'] : [])
+    assert.deepEqual(evaluate(hub, sessions, 11).notices, [])
+  }
 })

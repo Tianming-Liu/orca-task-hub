@@ -250,20 +250,26 @@ function applyItems(sessions: Session[], items: Record<string, unknown>[], home:
   }
 }
 
-export async function readSession(run: Run, chatId: string) {
+export async function readSession(run: Run, chatId: string, history = false, limit = history ? 80 : 16) {
   const result = await run([
     'agent',
     'read',
     'orca_session_id:' + chatId.replace(/^orca_session_id:/, ''),
     '--limit',
-    '16',
+    String(limit),
     '--json'
   ])
-  const messages = rows(result, 'entries').flatMap(({ kind, role, text }) => {
-    if (kind !== 'message' || (role !== 'user' && role !== 'assistant')) return []
-    const body = role === 'user' ? stripEnvelope(str(text)) : str(text)
-    return body.trim() && body.trim() !== 'NO_REPLY' ? [{ role, text: body }] : []
-  })
+  const messages = rows(result, 'entries').flatMap(
+    ({ kind, role, text, createdAt, timestamp, at, createdAtMs, timestampMs, ts }) => {
+      if (kind !== 'message' || (role !== 'user' && role !== 'assistant')) return []
+      const body = role === 'user' ? stripEnvelope(str(text)) : str(text)
+      const raw = createdAtMs ?? timestampMs ?? createdAt ?? timestamp ?? at ?? ts
+      const ms = typeof raw === 'string' && !Number.isFinite(+raw) ? Date.parse(raw) : Number(raw)
+      const time = history && Number.isFinite(ms) ? { at: ms } : {}
+      return body.trim() && body.trim() !== 'NO_REPLY' ? [{ role, text: body, ...time }] : []
+    }
+  )
+  if (history) return { messages }
   const last = messages.map((m) => m.role).lastIndexOf('assistant')
   return { messages: last < 0 ? [] : messages.slice(Math.max(0, last - 2), last + 1) }
 }
@@ -383,9 +389,10 @@ export async function syncSessions(
       ...local.flatMap((w) => records(w.agents))
     ]
     const blocked = (a: Record<string, unknown>) =>
-      [a.state, a.mainAgentState, object(a.mainAgent)?.state].some(
-        (x) => x === 'blocked' || x === 'waiting'
+      [a.state, a.mainAgentState, object(a.mainAgent)?.state, a.status, a.sidebarStatus].some(
+        (x) => x === 'blocked' || x === 'waiting' || x === 'permission'
       )
+    const shared = chats.value.filter((chat) => chat.closed !== true).length > 1
     for (const session of sessions) {
       Object.assign(session, workspace)
       const matches = (entry: Record<string, unknown>) =>
@@ -393,25 +400,36 @@ export async function syncSessions(
         str(entry.orcaSessionId).replace(/^orca_session_id:/, '') ===
           session.chatId.replace(/^orca_session_id:/, '')
       const linked = candidates.filter(matches)
+      let confirmedIdle = linked.some((a) => a.state === 'idle' || a.mainAgentState === 'idle')
       const source =
         linked.find(blocked) ??
         local.find((w) => {
           const main = object(w.mainAgent)
           const identified = main?.orcaSessionId ? main : w
           if (identified.orcaSessionId && !matches(identified)) return false
-          // A workspace badge may mirror a single identified chat's approval.
-          if (
-            !identified.orcaSessionId &&
-            records(w.agents).some((a) => a.orcaSessionId && blocked(a))
+          // A folder badge aggregates all children. Only a direct agent state
+          // can attribute a block to its named main session on a shared folder.
+          if (identified.orcaSessionId && (main?.state === 'idle' || w.mainAgentState === 'idle'))
+            confirmedIdle = true
+          if (confirmedIdle) return false
+          if (identified.orcaSessionId && blocked({
+            state: main?.state ?? w.mainAgentState ?? w.state
+          })) return true
+          if (shared) return false
+          const siblings = records(w.agents)
+          const otherBlocked = candidates.some((a) =>
+            a.orcaSessionId && blocked(a) && !matches(a) &&
+            (a.bot === botName || a.botName === botName ||
+              (w.worktreeId && a.worktreeId === w.worktreeId) || siblings.includes(a))
           )
-            return false
-          return blocked(w) || w.status === 'permission' || w.sidebarStatus === 'permission'
+          if (otherBlocked) return false
+          return blocked(w)
         })
       if (source) {
         session.permissionBlocked = true
         session.toolName =
           str(source.toolName) || str(object(source.mainAgent)?.toolName) || undefined
-      } else if (agents.status === 'rejected' || worktrees.status === 'rejected') {
+      } else if (!confirmedIdle && (agents.status === 'rejected' || worktrees.status === 'rejected')) {
         const old = previous.find((c) => bindingKey(c) === bindingKey(session))
         if (old?.permissionBlocked) {
           session.permissionBlocked = true
@@ -488,6 +506,7 @@ export async function discover(run: Run) {
             id: str(e.id),
             name: str(e.name) || str(e.id),
             runtimeId: str(e.runtimeId),
+            ...(validId(e.installationId) ? { installationId: e.installationId } : {}),
             hostPlatform: str(e.hostPlatform)
           }
         ]
