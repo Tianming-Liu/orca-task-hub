@@ -133,6 +133,8 @@ export async function openChat(run: Run, binding: Binding, follow: boolean, focu
   if (follow) await followPanel(run)
 }
 
+type DecisionRead = (botName: string, success: boolean) => void
+
 async function listItems(run: Run, bot: string) {
   const items: Record<string, unknown>[] = []
   const cursors = new Set<string>()
@@ -294,13 +296,93 @@ export async function syncHosts(run: Run, sessions: Session[]) {
   }))
 }
 
+// bots.roster includes other servers. bots.chats resolves names only on the selected runtime.
+function botNames(bots: Record<string, unknown>[]) {
+  return [...new Set(bots.filter((bot) => !bot.server).map((bot) => str(bot.name)).filter(validSessionPart))]
+}
+
+function chatRows(
+  chats: Record<string, unknown>[], botName: string, runtimeId?: string,
+  counts = new Map<string, number>()
+): Session[] {
+  return chats.flatMap((chat): Session[] => {
+    const chatId = str(chat.id)
+    if (!validSessionPart(chatId) || chat.closed === true) return []
+    const title = str(chat.title) || chatId
+    const lastSaid = str(chat.lastSaid)
+    return [
+      {
+        ...(runtimeId ? { runtimeId } : {}),
+        botName,
+        chatId,
+        title,
+        lastActivityAt: num(chat.lastActivityAt),
+        lastAsked: stripEnvelope(str(chat.lastAsked)).slice(0, 240),
+        lastSaid: stripEnvelope(lastSaid).slice(0, 240),
+        replySignature: lastSaid,
+        workerCount: counts.get(chatId) ?? 0,
+        running: counts.has(chatId)
+      }
+    ]
+  })
+}
+
+// Discover chats before requesting optional activity and decision metadata.
+// Reuse the exact roster and chat responses for enrichment, including failures.
+export async function remoteSessions(
+  run: Run, previous: Session[], saved: Observation[] | undefined, id: string,
+  show: (sessions: Session[]) => Promise<void>,
+  onDecisionRead?: DecisionRead
+) {
+  const roster = await run(['bot', 'list', '--json'])
+  const names = botNames(rows(roster, 'bots'))
+  const chats = new Map<string, Record<string, unknown>>()
+  let cursor = 0
+  async function consume() {
+    while (cursor < names.length) {
+      const name = names[cursor++]
+      const flag = '--bot=' + name
+      let candidates: Session[]
+      try {
+        const data = await run(['bot', 'chats', flag, '--json'])
+        candidates = chatRows(rows(data, 'chats'), name, id)
+        chats.set(flag, data)
+      } catch {
+        // One inaccessible bot must not hide the others.
+        continue
+      }
+      if (candidates.length) await show(candidates)
+    }
+  }
+  await Promise.all([consume(), consume()])
+  if (names.length && !chats.size) throw Error('Chat list unavailable')
+  // Keep enrichment within the same two-call budget as candidate discovery.
+  const lanes = [Promise.resolve(), Promise.resolve()]
+  let lane = 0
+  const cached: Run = async (args, timeout) => {
+    if (args[0] === 'bot' && args[1] === 'list') return { bots: names.map((name) => ({ name })) }
+    if (args[1] !== 'chats') {
+      const i = lane++ % lanes.length
+      const job = lanes[i].then(() => run(args, timeout))
+      lanes[i] = job.then(() => {}, () => {})
+      return job
+    }
+    const result = chats.get(args[2])
+    if (!result) throw Error('Chat list unavailable')
+    return result
+  }
+  const result = await syncSessions(cached, previous, saved, undefined, id, true, onDecisionRead)
+  return { sessions: result.sessions, partial: chats.size < names.length }
+}
+
 export async function syncSessions(
   run: Run,
   previous: Session[],
   saved: Observation[] = [],
   onlyBot?: string,
   runtimeId?: string,
-  remote = false
+  remote = false,
+  onDecisionRead?: DecisionRead
 ) {
   const observations = new Map([...saved, ...previous].map((c) => [bindingKey(c), c]))
   const degraded: string[] = []
@@ -319,7 +401,7 @@ export async function syncSessions(
     }
   }
 
-  const names = bots.value.map((bot) => str(bot.name)).filter(validSessionPart)
+  const names = botNames(bots.value)
   const grouped: Session[][] = []
   let cursor = 0
   async function consume() {
@@ -335,7 +417,17 @@ export async function syncSessions(
   async function loadBot(botName: string): Promise<Session[]> {
     const [chats, items, work] = await Promise.allSettled([
       run(['bot', 'chats', '--bot=' + botName, '--json']).then((data) => rows(data, 'chats')),
-      listItems(run, botName),
+      // Report as soon as pagination settles, before work or sibling bots finish.
+      listItems(run, botName).then(
+        (items) => {
+          onDecisionRead?.(botName, true)
+          return items
+        },
+        (error) => {
+          onDecisionRead?.(botName, false)
+          throw error
+        }
+      ),
       run(['bot', 'work', 'list', '--bot=' + botName, '--json']).then((data) => rows(data, 'items'))
     ])
     if (chats.status === 'rejected') {
@@ -351,35 +443,7 @@ export async function syncSessions(
       work.status === 'fulfilled' ? work.value : [],
       home
     )
-    const needsHome =
-      items.status === 'fulfilled'
-        ? items.value.some(
-            (i) =>
-              (i.status === 'needs_you' || i.status === 'in_progress') &&
-              (object(i.chat)?.id ?? home) === home
-          )
-        : previous.some((c) => c.botName === botName && c.chatId === home)
-    const sessions = chats.value.flatMap((chat): Session[] => {
-      const chatId = str(chat.id)
-      if (!validSessionPart(chatId) || chat.closed === true) return []
-      if (chat.home === true && !needsHome && !counts.has(chatId)) return []
-      const title = str(chat.title) || chatId
-      const lastSaid = str(chat.lastSaid)
-      return [
-        {
-          ...(runtimeId ? { runtimeId } : {}),
-          botName,
-          chatId,
-          title,
-          lastActivityAt: num(chat.lastActivityAt),
-          lastAsked: stripEnvelope(str(chat.lastAsked)).slice(0, 240),
-          lastSaid: stripEnvelope(lastSaid).slice(0, 240),
-          replySignature: lastSaid,
-          workerCount: counts.get(chatId) ?? 0,
-          running: counts.has(chatId)
-        }
-      ]
-    })
+    const sessions = chatRows(chats.value, botName, runtimeId, counts)
     const local =
       worktrees.status === 'fulfilled' ? worktrees.value.filter((w) => w.bot === botName) : []
     const homes = local.filter((w) => w.botHome === true)
@@ -425,6 +489,8 @@ export async function syncSessions(
           if (otherBlocked) return false
           return blocked(w)
         })
+      // A positive match is actionable, but a partial scan cannot prove clearance.
+      session.authKnown = !!source || (agents.status === 'fulfilled' && worktrees.status === 'fulfilled')
       if (source) {
         session.permissionBlocked = true
         session.toolName =
@@ -453,8 +519,11 @@ export async function syncSessions(
       degraded.push(botName)
       for (const session of sessions) {
         const old = previous.find((entry) => bindingKey(entry) === bindingKey(session))
-        if (old?.needs) session.needs = old.needs
-        session.stale = true
+        if (old?.needs) {
+          session.needs = old.needs
+          session.decisionStale = true
+        }
+        if (!remote) session.stale = true
       }
     }
     for (const c of sessions) {
@@ -488,10 +557,10 @@ export function scoped(run: Run, selector: string): Run {
             ? 1500
             : undefined
           : args[0] === 'status'
-            ? 2000
+            ? 8000
             : (args[0] === 'agent' && args[1] !== 'list') || args.includes('open')
               ? 8000
-              : 3500)
+              : 10000)
     )
 }
 
@@ -500,12 +569,13 @@ export function runtime(result: Record<string, unknown>) {
 }
 export async function discover(run: Run) {
   return rows(await run(['environment', 'list', '--json']), 'environments').flatMap((e) =>
-    validId(e.id) && validId(e.runtimeId)
+    validId(e.id)
       ? [
           {
             id: str(e.id),
             name: str(e.name) || str(e.id),
-            runtimeId: str(e.runtimeId),
+            // Keep a newly paired server selectable before its first runtime report.
+            runtimeId: validId(e.runtimeId) ? e.runtimeId : str(e.id),
             ...(validId(e.installationId) ? { installationId: e.installationId } : {}),
             hostPlatform: str(e.hostPlatform)
           }
@@ -524,9 +594,10 @@ export class Circuit {
   reset() {
     this.retryAt = this.failures = 0
   }
-  async probe(run: Run, id: string, now = Date.now()) {
+  async probe(run: Run, id: string | undefined, now = Date.now()) {
     if (!this.retryAt || now < this.retryAt) return false
-    if (runtime(await run(['status', '--json'])) !== id) throw Error('Runtime mismatch')
+    const live = runtime(await run(['status', '--json']))
+    if (!validId(live) || (id && live !== id)) throw Error('Runtime mismatch')
     this.reset()
     return true
   }

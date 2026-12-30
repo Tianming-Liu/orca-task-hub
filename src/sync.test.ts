@@ -1,7 +1,13 @@
 import { assert, test, mockHost, mountWorker } from 'orca/testing'
 // @ts-ignore Shared panel model
 import { activeRows } from './panel-view.js'
-import { capture, readSlots, reconcileHosts, resume, migrate, merge, decode, encode, slots, confirmSlot } from './sync'
+// @ts-ignore Node test APIs
+import { mkdtemp, mkdir, writeFile, rm, symlink, realpath } from 'node:fs/promises'
+// @ts-ignore Node test APIs
+import { tmpdir } from 'node:os'
+// @ts-ignore Node test APIs
+import { join } from 'node:path'
+import { localHubPresent, capture, readSlots, reconcileHosts, resume, migrate, merge, decode, encode, slots, confirmSlot } from './sync'
 import { apply, evaluate } from './model'
 import {
   bindingKey,
@@ -11,7 +17,7 @@ import {
   type Session,
   type Action
 } from './protocol'
-import { Circuit, scoped, openChat, sendMessage, discover, type Run } from './cli'
+import { Circuit, scoped, openChat, sendMessage, discover, syncSessions, type Run } from './cli'
 import { start, deactivate, resolveHost } from './worker'
 
 const binding = { runtimeId: 'A', botName: 'Studio', chatId: 'one' }
@@ -153,7 +159,7 @@ test('Host circuit backs off, probes once due, and recovers with bounded timeout
     ['bot', 'chats', 'open']
   ])
     await scoped(run, 'paired')(args)
-  assert.deepEqual(timeouts, [1500, 2000, 3500, 8000, 8000, 8000])
+  assert.deepEqual(timeouts, [1500, 8000, 10000, 8000, 8000, 8000])
 })
 
 test('Disabled peers stay untouched, remote scans cannot block local polls, and navigation stays client-side', async () => {
@@ -253,7 +259,7 @@ test('Ordinary host reads and rules cannot overwrite newer edits after a clock r
   assert.equal(a.settings?.taskGroup, 'schedule')
 })
 
-test('Two failed scans keep the last remote row offline and suppress further remote commands', async () => {
+test('Two failed chat scans keep cached rows and manual refresh immediately clears backoff', async () => {
   let fail = false
   let count = 0
   const run: Run = async (args) => {
@@ -290,10 +296,24 @@ test('Two failed scans keep the last remote row offline and suppress further rem
     assert.ok(s.hosts?.[0].offline)
     assert.ok(s.sessions.find((c) => c.runtimeId === 'B')?.envOffline)
     const calls = count
+    fail = false
     await w.request('hub.act', { kind: 'refresh' })
     await w.request('hub.sync')
     await tick()
-    assert.equal(count, calls)
+    assert.ok(count > calls)
+    assert.ok(!(await w.request('hub.get')).hosts?.[0].offline)
+    fail = true
+    for (let i = 0; i < 2; i++) {
+      await w.request('hub.act', { kind: 'refresh' })
+      await tick()
+    }
+    assert.ok((await w.request('hub.get')).hosts?.[0].offline)
+    fail = false
+    await w.request('hub.act', { kind: 'environment', id: 'paired', enabled: true })
+    await tick()
+    const retried = await w.request('hub.get')
+    assert.ok(!retried.hosts?.[0].offline && !retried.hosts?.[0].scanError)
+    assert.ok(!retried.sessions.find((c) => c.runtimeId === 'B')?.envOffline)
   } finally {
     await w.deactivate()
   }
@@ -454,7 +474,7 @@ test('Reinstalled runtime remaps local bindings, keeps remote records and suppre
   assert.deepEqual(migrate(next, 'C'), next)
 })
 
-test('A mirror without Sessions backs off on transport failures and recovers through a single status probe', async () => {
+test('Panel sync scans its target and manual refresh bypasses both transport backoffs', async () => {
   const { run, trees } = fakeRepo()
   const state = migrate(initialState(), 'B')
   state.syncConfig = { mode: 'client', targetEnvId: 'paired', targetRuntimeId: 'A' }
@@ -477,7 +497,9 @@ test('A mirror without Sessions backs off on transport failures and recovers thr
         probes++
         return { runtime: { runtimeId: 'A' } }
       }
-      if (args[0] === 'bot') throw Error('Sessions disabled')
+      if (args[0] === 'bot' && !offline) return { bots: [] }
+      if (args[1] === 'ps') return { worktrees: [] }
+      if (args[0] === 'agent') return { agents: [] }
       if (args[0] === 'repo') scans++
       if (offline) throw Error('timeout')
       return run(args)
@@ -496,14 +518,14 @@ test('A mirror without Sessions backs off on transport failures and recovers thr
     assert.ok((await w.request('hub.get')).hosts?.[0].offline)
     await w.request('hub.act', { kind: 'refresh' })
     await tick()
-    assert.equal(scans, 2)
+    assert.equal(scans, 3)
     offline = false
     Date.now = () => original() + 16000
     await w.request('hub.act', { kind: 'refresh' })
     await tick()
     const s = await w.request('hub.get')
-    assert.equal(probes, 1)
-    assert.equal(s.hosts?.[0].enabled, false)
+    assert.equal(probes, 0)
+    assert.equal(s.hosts?.[0].enabled, true)
     assert.equal(s.hosts?.[0].offline, false)
     assert.equal(s.tasks[0].title, 'from primary')
     assert.equal(s.syncStatus, 'Ready · 2')
@@ -888,7 +910,7 @@ test('A newly paired client matches scanned chats to a restarted writer through 
   const primary = migrate(archive, 'A')
   trees[1].comment = encode(primary.mirror!, 'A', 'restart')
   const client = migrate(initialState(), 'B')
-  client.environments = { paired: { enabled: true, runtimeId: 'restart', installationId: 'stable' } }
+  client.environments = { paired: { enabled: false, runtimeId: 'restart', installationId: 'stable' } }
   client.syncConfig = { mode: 'client', targetEnvId: 'paired', targetRuntimeId: 'restart' }
   const raw: Run = async (args) => {
     if (args[0] === 'status') return { runtime: { runtimeId: 'B2' } }
@@ -1496,4 +1518,603 @@ test('Conflicting machine claims keep a legacy slot active in either traversal o
     assert.equal(after.count, 4)
     assert.equal(after.writers.get('A1'), 'A1')
   }
+})
+
+test('A paired server without runtime metadata is selectable and keeps an explicit opt-out', async () => {
+  const hosts = await discover(async () => ({ environments: [{ id: 'paired', name: 'Studio' }] }))
+  const s = resume(initialState(), 'A')
+  reconcileHosts(s, hosts)
+  assert.equal(hosts[0].runtimeId, 'paired')
+  apply(s, { kind: 'environment', id: 'paired', enabled: false }, [], 1)
+  reconcileHosts(s, [{ ...hosts[0], runtimeId: 'B' }])
+  assert.equal(s.environments?.paired.disabled, true)
+  assert.equal(s.environments?.paired.enabled, false)
+  assert.equal(s.runtimeAliases?.B, 'paired')
+  assert.equal(s.syncConfig?.mode, 'off')
+})
+
+test('Slow tunnel budgets allow core reads and Home is watchable before failed enrichment', async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const calls: string[] = []
+  const run: Run = async (args, timeout) => {
+    const remote = args.includes('paired')
+    if (args[0] === 'environment') return { environments: [{ id: 'paired', runtimeId: 'B' }] }
+    if (args[0] === 'status') {
+      if (remote && timeout! < 2500) throw Error('probe timed out')
+      return { runtime: { runtimeId: remote ? 'B' : 'A' } }
+    }
+    if (!remote) return { bots: [], worktrees: [], agents: [] }
+    if (timeout! < 6000) throw Error('tunnel timed out')
+    calls.push(args.slice(0, 2).join(' '))
+    if (args[0] === 'bot' && args[1] === 'list') return { bots: [{ name: 'Studio' }] }
+    if (args[1] === 'chats') return { chats: [{ id: 'one', home: true, title: 'Home' }] }
+    await gate
+    throw Error('optional metadata unavailable')
+  }
+  const c = new Circuit()
+  c.fail(0)
+  c.fail(1)
+  assert.ok(await c.probe(scoped(run, 'paired'), 'B', c.retryAt))
+  const host = mockHost()
+  const w = await mountWorker({ default: (api) => start(api, run, undefined, true), deactivate }, { host })
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 3))
+  try {
+    await w.request('hub.act', { kind: 'refresh' })
+    const enable = { kind: 'environment' as const, id: 'paired', enabled: true }
+    await w.request('hub.act', enable)
+    await tick()
+    assert.deepEqual(calls.slice(0, 2), ['bot list', 'bot chats'])
+    assert.ok((await w.request('hub.get')).hosts?.[0].loading)
+    const watched = await w.request('hub.act', { kind: 'watch', binding: other })
+    assert.equal(watched.watches?.[0].title, 'Home')
+    release()
+    await tick()
+    await w.request('hub.act', { kind: 'refresh' })
+    await tick()
+    const result = await w.request('hub.get')
+    assert.ok(!result.hosts?.[0].offline && !result.hosts?.[0].scanError)
+    assert.ok(!result.hosts?.[0].loading)
+    assert.equal(result.sessions[0].chatId, 'one')
+    assert.equal(activeRows(result)[0].c.runtimeId, 'B')
+    for (const cmd of ['worktree ps', 'agent list', 'bot item', 'bot work'])
+      assert.ok(calls.includes(cmd))
+  } finally {
+    release()
+    await w.deactivate()
+  }
+})
+
+test('A remote item timeout keeps chats usable but rejects cached decisions until revalidated', async () => {
+  let timeout = false
+  let sends = 0
+  const raw: Run = async (args) => {
+    if (args[0] === 'status') return { runtime: { runtimeId: 'A' } }
+    if (args[0] === 'environment') return { environments: [{ id: 'paired', runtimeId: 'B' }] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[1] === 'send') sends++
+    if (args[0] === 'agent') return { agents: [] }
+    if (args[1] === 'list') return { bots: args.includes('paired') ? [{ name: 'Studio' }] : [] }
+    if (args[1] === 'chats') return { chats: [{ id: 'one', title: 'Review' }] }
+    if (args[1] !== 'item') return { items: [] }
+    if (timeout) throw Error('item timeout')
+    return { items: [{
+      status: 'needs_you', number: 1, chat: { id: 'one' },
+      question: { eventId: 'event', text: 'Continue?' }
+    }] }
+  }
+  const w = await mountWorker(
+    { default: (api) => start(api, raw, undefined, true), deactivate },
+    { host: mockHost() }
+  )
+  const scan = async () => {
+    await w.request('hub.act', { kind: 'environment', id: 'paired', enabled: true })
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 2))
+      const s = await w.request('hub.get')
+      if (!s.hosts?.[0].loading && s.sessions[0]?.needs) return s.sessions[0]
+    }
+    throw Error('Missing decision')
+  }
+  const submit = () => w.request('hub.act', {
+    kind: 'decide', binding: other, eventId: 'event', choices: [], note: 'Continue'
+  })
+  try {
+    assert.ok(!(await scan()).decisionStale)
+    timeout = true
+    const cached = await scan()
+    assert.equal(cached.needs?.items?.[0].eventId, 'event')
+    assert.ok(cached.decisionStale && !cached.stale && !cached.envOffline)
+    await assert.rejects(submit(), /Decision unavailable/)
+    assert.equal(sends, 0)
+    timeout = false
+    assert.ok(!(await scan()).decisionStale)
+    await submit()
+    assert.equal(sends, 1)
+  } finally {
+    await w.deactivate()
+  }
+})
+
+test('Enabling a host during queued rediscovery scans the replacement immediately', async () => {
+  let release!: () => void
+  const disk = new Promise<void>((resolve) => { release = resolve })
+  let writing = false
+  let replacement = false
+  let scans = 0
+  const raw: Run = async (args) => {
+    if (args[0] === 'status') return { runtime: { runtimeId: 'A' } }
+    if (args[0] === 'environment') return { environments: [{
+      id: 'paired', runtimeId: replacement ? 'B2' : 'B', name: 'Studio'
+    }] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[0] === 'agent') return { agents: [] }
+    if (args[1] === 'list') {
+      if (!args.includes('paired')) return { bots: [] }
+      scans++
+      return { bots: [{ name: 'Studio' }] }
+    }
+    if (args[1] === 'chats') return { chats: [{ id: 'one' }] }
+    return { items: [] }
+  }
+  const w = await mountWorker({
+    default: (api) => start({
+      ...api,
+      storage: {
+        ...api.storage,
+        set: async (key, value) => {
+          if (key === 'hub' && (value as State).runtimeAliases?.B2 === 'B') {
+            writing = true
+            await disk
+          }
+          return api.storage.set(key, value)
+        }
+      }
+    }, raw, undefined, true),
+    deactivate
+  }, { host: mockHost() })
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 2))
+  try {
+    for (let i = 0; i < 50 && !(await w.request('hub.get')).hosts?.length; i++) await tick()
+    assert.equal((await w.request('hub.get')).hosts?.[0].runtimeId, 'B')
+    replacement = true
+    const refresh = w.request('hub.act', { kind: 'refresh' })
+    for (let i = 0; i < 50 && !writing; i++) await tick()
+    assert.ok(writing)
+    const enable = w.request('hub.act', { kind: 'environment', id: 'paired', enabled: true })
+    await tick()
+    assert.equal(scans, 0)
+    release()
+    await Promise.all([refresh, enable])
+    for (let i = 0; i < 50 && !(await w.request('hub.get')).sessions.length; i++) await tick()
+    assert.equal(scans, 1)
+    assert.equal((await w.request('hub.get')).sessions[0].runtimeId, 'B')
+  } finally {
+    release()
+    await w.deactivate()
+  }
+})
+
+test('Unknown approval state preserves a persisted receipt even without a warm session cache', async () => {
+  for (const failed of ['agent', 'worktree']) {
+    const s = migrate(archive, 'A')
+    s.authNotified = [bindingKey(other)]
+    s.watches = [{ ...other, title: 'Review' }]
+    let missing = true
+    let blocked = true
+    const read = async () => (await syncSessions(async (args) => {
+      if (missing && args[0] === failed) throw Error('timeout')
+      if (args[0] === 'worktree') return { worktrees: [] }
+      if (args[0] === 'agent') return { agents: [
+        { orcaSessionId: 'one', state: blocked && !missing ? 'blocked' : 'idle' }
+      ] }
+      if (args[1] === 'chats') return { chats: [{ id: 'one' }] }
+      return { items: [] }
+    }, [], [], 'Studio', 'B', true)).sessions
+    const unknown = await read()
+    assert.equal(unknown[0].authKnown, false)
+    assert.ok(!unknown[0].permissionBlocked && !unknown[0].stale)
+    assert.equal(evaluate(s, unknown, 1).notices.length, 0)
+    assert.deepEqual(s.authNotified, [bindingKey(other)])
+    missing = false
+    assert.equal(evaluate(s, await read(), 2).notices.length, 0)
+    blocked = false
+    evaluate(s, await read(), 3)
+    assert.equal(s.authNotified, undefined)
+    blocked = true
+    assert.equal(evaluate(s, await read(), 4).notices.length, 1)
+  }
+})
+
+test('A missing host is rediscovered once outside the publication queue before enabling', async () => {
+  let available = false
+  let discoveries = 0
+  let scans = 0
+  const raw: Run = async (args) => {
+    if (args[0] === 'status') return { runtime: { runtimeId: 'A' } }
+    if (args[0] === 'environment') {
+      discoveries++
+      return { environments: available ? [{ id: 'paired', runtimeId: 'B' }] : [] }
+    }
+    if (args.includes('paired') && args[0] === 'bot' && args[1] === 'list') scans++
+    return { bots: [], agents: [], worktrees: [] }
+  }
+  const w = await mountWorker(
+    { default: (api) => start(api, raw, undefined, true), deactivate },
+    { host: mockHost() }
+  )
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.equal(discoveries, 1)
+    available = true
+    const s = await w.request('hub.act', { kind: 'environment', id: 'paired', enabled: true })
+    assert.equal(s.hosts?.[0].enabled, true)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.equal(discoveries, 2)
+    assert.equal(scans, 1)
+  } finally {
+    await w.deactivate()
+  }
+})
+
+test('A failed Alpha item read blocks its cached decision while Beta work is still pending', async () => {
+  let release!: () => void
+  const betaWork = new Promise<void>((resolve) => { release = resolve })
+  let failAlpha = false
+  let alphaFailed = false
+  let betaWaiting = false
+  let sends = 0
+  const raw: Run = async (args) => {
+    if (args[0] === 'status') return { runtime: { runtimeId: 'A' } }
+    if (args[0] === 'environment') return { environments: [{ id: 'paired', runtimeId: 'B' }] }
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[1] === 'send') sends++
+    if (args[0] === 'agent') return { agents: [] }
+    if (args[1] === 'list') return {
+      bots: args.includes('paired') ? [{ name: 'Alpha' }, { name: 'Beta' }] : []
+    }
+    const alpha = args.includes('--bot=Alpha')
+    if (args[1] === 'chats') return { chats: [{ id: alpha ? 'one' : 'two' }] }
+    if (args[1] === 'work') {
+      if (failAlpha && !alpha) {
+        betaWaiting = true
+        await betaWork
+        betaWaiting = false
+      }
+      return { items: [] }
+    }
+    if (failAlpha && alpha) {
+      alphaFailed = true
+      throw Error('Alpha item timeout')
+    }
+    return { items: [{
+      status: 'needs_you', number: 1, chat: { id: alpha ? 'one' : 'two' },
+      question: { eventId: alpha ? 'evt1' : 'evt2', text: 'Continue?' }
+    }] }
+  }
+  const w = await mountWorker(
+    { default: (api) => start(api, raw, undefined, true), deactivate },
+    { host: mockHost() }
+  )
+  const scan = () => w.request('hub.act', { kind: 'environment', id: 'paired', enabled: true })
+  const submit = () => w.request('hub.act', {
+    kind: 'decide', binding: { ...other, botName: 'Alpha' }, eventId: 'evt1', choices: [], note: 'Yes'
+  })
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 2))
+  const settled = async () => {
+    for (let i = 0; i < 50; i++) {
+      await tick()
+      const s = await w.request('hub.get')
+      if (!s.hosts?.[0].loading && s.sessions.length === 2) return s.sessions
+    }
+    throw Error('Scan did not settle')
+  }
+  try {
+    await scan()
+    assert.equal((await settled())[0].needs?.items?.[0].eventId, 'evt1')
+    failAlpha = true
+    await scan()
+    for (let i = 0; i < 50 && !(alphaFailed && betaWaiting); i++) await tick()
+    assert.ok(alphaFailed && betaWaiting)
+    await assert.rejects(submit(), /Decision unavailable/)
+    assert.equal(sends, 0)
+    const mid = await w.request('hub.get')
+    assert.ok(mid.hosts?.[0].loading && betaWaiting)
+    assert.ok(mid.sessions.find((c) => c.botName === 'Alpha')?.decisionStale)
+    assert.ok(!mid.sessions.find((c) => c.botName === 'Beta')?.decisionStale)
+    release()
+    assert.ok((await settled())[0].decisionStale)
+    failAlpha = false
+    await scan()
+    assert.ok(!(await settled())[0].decisionStale)
+    await submit()
+    assert.equal(sends, 1)
+  } finally {
+    release()
+    await w.deactivate()
+  }
+})
+
+test('A marked local repository connects automatically and Off survives restart until This Mac', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'panel-sync-')))
+  const repo = join(dir, 'hub-repo')
+  const git = join(repo, '.git')
+  const host = mockHost()
+  let checks = 0
+  const launch = () => mountWorker({
+    default: api => start(api, async args => {
+      if (args[0] === 'repo') throw Error('isolate native registration')
+      return { runtime: { runtimeId: 'A' }, environments: [], worktrees: [], agents: [], bots: [] }
+    }, undefined, true, () => {
+      checks++
+      return localHubPresent(repo)
+    }), deactivate
+  }, { host })
+  try {
+    await mkdir(join(git, 'objects'), { recursive: true })
+    await mkdir(join(git, 'refs'))
+    await mkdir(join(git, 'logs'))
+    await writeFile(join(git, 'HEAD'), 'ref: refs/heads/main\n')
+    assert.ok(!await localHubPresent(repo))
+    await writeFile(join(git, 'logs', 'HEAD'),
+      '0'.repeat(40) + ' ' + 'a'.repeat(40) + ' Task Hub <task-hub@localhost> 100 +0000\tcommit (initial): Task Hub sync\n')
+    assert.ok(await localHubPresent(repo))
+    await writeFile(join(git, 'logs', 'HEAD'), '')
+    await writeFile(join(git, 'task-hub.sync.v2'), 'task-hub.sync.v2')
+    await symlink(repo, join(dir, 'link'))
+    assert.ok(!await localHubPresent(join(dir, 'link')))
+    const w = await launch()
+    try {
+      for (let i = 0; i < 50 && (await w.request('hub.get')).syncConfig?.mode !== 'hub'; i++)
+        await new Promise(r => setTimeout(r, 3))
+      assert.equal((await w.request('hub.get')).syncConfig?.mode, 'hub')
+      await w.request('hub.act', { kind: 'mirror', mode: 'off', targetEnvId: null })
+      assert.equal((host.data().storage.hub as State).localSyncPaused, true)
+    } finally { await w.deactivate() }
+    const again = await launch()
+    try {
+      assert.equal((await again.request('hub.get')).syncConfig?.mode, 'off')
+      assert.equal(checks, 1)
+      await again.request('hub.act', { kind: 'mirror', mode: 'hub', targetEnvId: null })
+      assert.equal((host.data().storage.hub as State).localSyncPaused, false)
+      assert.equal((await again.request('hub.get')).syncConfig?.mode, 'hub')
+    } finally { await again.deactivate() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('Legacy preferences never poll idle machines, a picker retries immediately and Watch keeps demand', async () => {
+  const s = migrate(initialState(), 'A')
+  s.environments = { paired: { enabled: true, runtimeId: 'B' } }
+  Object.assign(s.settings!, { enabledEnvironments: ['paired'] })
+  const calls: string[] = []
+  let fail = true
+  const raw: Run = async args => {
+    if (args[0] === 'environment') return { environments: [{ id: 'paired', runtimeId: 'B' }, { id: 'idle' }] }
+    if (args.includes('idle')) calls.push('idle')
+    if (args.includes('paired')) {
+      calls.push(args[1])
+      if (fail) throw Error('timeout')
+      if (args[1] === 'list') return { bots: [{ name: 'Studio' }] }
+      if (args[1] === 'chats') return { chats: [{ id: 'one', title: 'Review' }] }
+    }
+    return { runtime: { runtimeId: 'A' }, worktrees: [], agents: [], bots: [], items: [] }
+  }
+  const w = await mountWorker({ default: api => start(api, raw, undefined, true), deactivate },
+    { host: mockHost({ storage: { hub: JSON.parse(JSON.stringify(s)) } }) })
+  const tick = () => new Promise(r => setTimeout(r, 8))
+  const select = (enabled: boolean) => w.request('hub.act', { kind: 'environment', id: 'paired', enabled })
+  try {
+    await tick()
+    await w.request('hub.act', { kind: 'refresh' })
+    await tick()
+    assert.equal(calls.length, 0)
+    await select(true)
+    await tick()
+    await w.request('hub.act', { kind: 'refresh' })
+    await tick()
+    assert.ok((await w.request('hub.get')).hosts?.[0].offline)
+    fail = false
+    await select(true)
+    await tick()
+    assert.equal((await w.request('hub.get')).sessions[0].runtimeId, 'B')
+    await w.request('hub.act', { kind: 'watch', binding: other })
+    await select(false)
+    calls.length = 0
+    await w.request('hub.act', { kind: 'refresh' })
+    await tick()
+    assert.ok(calls.includes('chats') && !calls.includes('idle'))
+    await w.request('hub.act', { kind: 'dismiss', binding: other })
+    calls.length = 0
+    await w.request('hub.act', { kind: 'refresh' })
+    await tick()
+    assert.deepEqual(calls, [])
+  } finally { await w.deactivate() }
+})
+
+test('An unassigned task probes each unknown runtime once, then polls only the matching installation', async () => {
+  const s = migrate(initialState(), 'A')
+  apply(s, { kind: 'create', edit: { title: 'Bound', binding: other } }, [{ ...chat, ...other }], 10)
+  capture(s, 10)
+  const calls: string[] = []
+  const raw: Run = async (args, timeout) => {
+    if (args[0] === 'environment') return { environments: [{ id: 'paired' }, { id: 'idle' }] }
+    const env = args.at(-1)
+    if (env !== 'local') {
+      calls.push(env + ':' + args[0])
+      if (args[0] === 'status') {
+        assert.equal(timeout, 8000)
+        return { runtime: { runtimeId: env === 'paired' ? 'B' : 'C' } }
+      }
+    }
+    return { runtime: { runtimeId: 'A' }, worktrees: [], agents: [], bots: [], items: [] }
+  }
+  const w = await mountWorker({ default: api => start(api, raw, undefined, true), deactivate },
+    { host: mockHost({ storage: { hub: JSON.parse(JSON.stringify(s)) } }) })
+  try {
+    for (let i = 0; i < 3; i++) {
+      await new Promise(r => setTimeout(r, 10))
+      await w.request('hub.act', { kind: 'refresh' })
+    }
+    assert.deepEqual(calls.filter(x => x.startsWith('idle:')), ['idle:status'])
+    assert.equal(calls.filter(x => x === 'paired:status').length, 1)
+    assert.ok(calls.filter(x => x === 'paired:bot').length >= 2)
+  } finally { await w.deactivate() }
+})
+
+test('A missing sync source asks for setup without remote creation, then imported watches wake a third host', async () => {
+  const { run, trees } = fakeRepo()
+  const primary = migrate(initialState(), 'A')
+  const third = { ...binding, runtimeId: 'C' }
+  apply(primary, { kind: 'watch', binding: third }, [{ ...chat, ...third }], 10)
+  capture(primary, 10)
+  trees[1].comment = encode(primary.mirror!, 'A', 'A')
+  const client = migrate(initialState(), 'B')
+  client.syncConfig = { mode: 'client', targetEnvId: 'paired' }
+  let available = false
+  const commands: string[] = []
+  const raw: Run = async args => {
+    if (args[0] === 'environment') return { environments: [
+      { id: 'paired', runtimeId: 'A' }, { id: 'third', runtimeId: 'C' }
+    ] }
+    if (args[0] === 'repo') {
+      commands.push(args[1])
+      if (!available) return { repos: [] }
+      return run(args)
+    }
+    if (args[0] === 'worktree' && args[1] !== 'ps') return run(args)
+    if (args.includes('third')) {
+      commands.push('third')
+      if (args[1] === 'list') return { bots: [{ name: 'Studio' }] }
+      if (args[1] === 'chats') return { chats: [{ id: 'one', title: 'Review' }] }
+    }
+    return { runtime: { runtimeId: 'B' }, agents: [], bots: [], worktrees: [], items: [] }
+  }
+  const w = await mountWorker({ default: api => start(api, raw, undefined, true), deactivate },
+    { host: mockHost({ storage: { hub: JSON.parse(JSON.stringify(client)) } }) })
+  try {
+    for (let i = 0; i < 50 && (await w.request('hub.get')).syncStatus !== 'Setup'; i++)
+      await new Promise(r => setTimeout(r, 3))
+    assert.equal((await w.request('hub.get')).syncStatus, 'Setup')
+    assert.deepEqual(commands, ['list'])
+    available = true
+    await w.request('hub.act', { kind: 'refresh' })
+    for (let i = 0; i < 50 && !(await w.request('hub.get')).sessions.length; i++)
+      await new Promise(r => setTimeout(r, 3))
+    const snapshot = await w.request('hub.get')
+    assert.equal(snapshot.watches?.[0].runtimeId, 'C')
+    assert.equal(activeRows(snapshot)[0].c.runtimeId, 'C')
+    assert.ok(commands.includes('third'))
+  } finally { await w.deactivate() }
+})
+
+test('Verified histories collapse placeholder and rotated watches without a third writer slot', async () => {
+  for (const old of ['primaryEnv', 'C1']) {
+    const { run, trees } = fakeRepo()
+    const primary = resume(initialState(), 'A')
+    const peer = resume(initialState(), 'B')
+    for (const [s, runtimeId] of [[primary, old], [peer, 'C2']] as const) {
+      const b = { ...binding, runtimeId }
+      apply(s, { kind: 'watch', binding: b }, [{ ...chat, ...b }], 12)
+      capture(s, 12)
+    }
+    primary.environments = { primaryEnv: {
+      enabled: false, installationId: 'compute', runtimeId: old, seenRuntimeIds: [old, 'C2']
+    } }
+    const primarySlot = await readSlots(run, 'A', false, 'repo', primary)
+    await primarySlot.save(primary.mirror!, 'A', ['A'], primary.environments)
+    const slot = await readSlots(run, 'B', false, 'repo', peer)
+    assert.equal(slot.writers.get(old), 'C2')
+    const [host] = reconcileHosts(peer, [{ id: 'secondaryEnv', name: 'Compute', runtimeId: 'C2' }], slot.writers)
+    merge(peer, slot.peers)
+    assert.equal(peer.watches?.length, 1)
+    assert.equal(peer.watches?.[0].runtimeId, host.runtimeId)
+    assert.equal(host.runtimeId, 'C2')
+    assert.equal(trees.length, 2)
+  }
+})
+
+test('Ambiguous verified non-writer histories never redirect a shared key or independent machines', async () => {
+  const { run, trees } = fakeRepo()
+  for (const id of ['A', 'B']) {
+    const s = resume(initialState(), id)
+    const comment = encode(s.mirror!, id, id, [id], undefined, {
+      machineId: s.machineId, verifiedHistories: [['C1', id + 'new'], ['A', 'B', 'mixed']]
+    })
+    if (id === 'A') trees[1].comment = comment
+    else trees.push({ id, branch: 'slot-B', comment, isMainWorktree: false })
+  }
+  for (let i = 0; i < 2; i++) {
+    trees.reverse()
+    const { writers } = await readSlots(run, 'H', false, 'repo')
+    assert.ok(!writers.has('C1') && !writers.has('mixed'))
+    assert.equal(writers.get('A'), 'A')
+    assert.equal(writers.get('B'), 'B')
+  }
+})
+
+test('An imported C2 watch rechecks an old C1 pairing once despite absent or stale discovery', async () => {
+  for (const runtimeId of [undefined, 'C1']) {
+    const { run, trees } = fakeRepo()
+    const primary = resume(initialState(), 'A')
+    const b = { ...binding, runtimeId: 'C2' }
+    apply(primary, { kind: 'watch', binding: b }, [{ ...chat, ...b }], 11)
+    capture(primary, 11)
+    trees[1].comment = encode(primary.mirror!, 'A', 'A')
+    const client = resume(initialState(), 'B')
+    client.environments = { compute: { enabled: false, runtimeId: 'C1', seenRuntimeIds: ['C1'] } }
+    client.syncConfig = { mode: 'client', targetEnvId: 'primary' }
+    let probes = 0
+    const raw: Run = async args => {
+      if (args[0] === 'environment') return { environments: [
+        { id: 'primary', runtimeId: 'A' }, { id: 'compute', runtimeId }
+      ] }
+      if (args[0] === 'repo' || (args[0] === 'worktree' && args[1] !== 'ps')) return run(args)
+      if (args[0] === 'status') {
+        if (args.includes('compute')) probes++
+        return { runtime: { runtimeId: args.includes('compute') ? 'C2' : args.includes('primary') ? 'A' : 'B' } }
+      }
+      if (args.includes('compute') && args[1] === 'list') return { bots: [{ name: 'Studio' }] }
+      if (args[1] === 'chats') return { chats: [{ id: 'one', title: 'Review' }] }
+      return { worktrees: [], agents: [], bots: [], items: [] }
+    }
+    const w = await mountWorker({ default: api => start(api, raw, undefined, true), deactivate },
+      { host: mockHost({ storage: { hub: JSON.parse(JSON.stringify(client)) } }) })
+    try {
+      for (let i = 0; i < 50 && !(await w.request('hub.get')).sessions.length; i++)
+        await new Promise(r => setTimeout(r, 3))
+      for (let i = 0; i < 2; i++) {
+        await w.request('hub.act', { kind: 'refresh' })
+        await new Promise(r => setTimeout(r, 8))
+      }
+      const s = await w.request('hub.get')
+      assert.equal(probes, 1)
+      assert.equal(s.sessions.length, 1)
+      assert.equal(s.watches?.length, 1)
+      assert.equal(bindingKey(s.watches![0]), bindingKey(s.sessions[0]))
+    } finally { await w.deactivate() }
+  }
+})
+
+test('Unrelated online identities stay quiet until advertised identity changes', async () => {
+  const client = resume(initialState(), 'B')
+  const missing = { ...binding, runtimeId: 'C2' }
+  apply(client, { kind: 'watch', binding: missing }, [{ ...chat, ...missing }], 10)
+  capture(client, 10)
+  let installationId = 'first'
+  const calls: string[] = []
+  const raw: Run = async args => {
+    if (args[0] === 'environment') return { environments: [{ id: 'server', installationId }] }
+    if (args.includes('server')) calls.push(args[0])
+    return { runtime: { runtimeId: args.includes('server') ? 'other' : 'B' }, bots: [], agents: [], worktrees: [] }
+  }
+  const w = await mountWorker({ default: api => start(api, raw, undefined, true), deactivate },
+    { host: mockHost({ storage: { hub: JSON.parse(JSON.stringify(client)) } }) })
+  try {
+    for (const id of ['first', 'first', 'second', 'second']) {
+      installationId = id
+      await w.request('hub.act', { kind: 'refresh' })
+      await new Promise(r => setTimeout(r, 8))
+    }
+    assert.deepEqual(calls, ['status', 'status'])
+  } finally { await w.deactivate() }
 })

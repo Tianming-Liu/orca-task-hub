@@ -20,7 +20,7 @@ import { draftText } from './envelope.js'
 import { activeRows } from './panel-view.js'
 import { answer } from './decisions'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { cleanState, capture, resume, merge, slots, rememberLocal, reconcileHosts, type Mirror } from './sync'
+import { localHubPresent, cleanState, capture, resume, merge, slots, rememberLocal, reconcileHosts, type Mirror } from './sync'
 import {
   scoped,
   runtime,
@@ -33,6 +33,7 @@ import {
   openChat,
   syncHosts,
   syncSessions,
+  remoteSessions,
   type Run
 } from './cli'
 import { apply, evaluate, lookup, syncReads } from './model'
@@ -82,7 +83,8 @@ export async function start(
   orca: OrcaWorkerApi,
   raw: Run,
   fixture?: Session[],
-  production = false
+  production = false,
+  detectHub?: () => Promise<boolean>
 ) {
   const run = production ? scoped(raw, 'local') : raw
   let state = ((await orca.storage.get('hub')) as State | null) ?? initialState()
@@ -101,9 +103,31 @@ export async function start(
   if (!production) state = cleanState(state)
   const local = state.localRuntimeId
   let hosts: Environment[] = []
+  // Picker demand is transient. Old per-host preferences never schedule polling.
+  let pickerHost = ''
+  let pickerUntil = 0
+  let pickerGeneration = 0
+  function boundIds(source: State) {
+    const ids = new Set<string>()
+    const add = (b: Binding) => {
+      const id = canonical(b, source).runtimeId
+      if (id && id !== local) ids.add(id)
+    }
+    for (const w of source.watches ?? []) add(w)
+    for (const task of source.tasks) if (!task.done && task.binding) add(task.binding)
+    return ids
+  }
+  function needed(h: Environment, source = state, ids = boundIds(source)) {
+    const cfg = source.syncConfig
+    return (pickerHost === h.id && pickerUntil > Date.now()) ||
+      (cfg?.mode === 'client' && cfg.targetEnvId === h.id) || ids.has(h.runtimeId)
+  }
+  let discoveryFailed = false
   let syncStatus = state.syncConfig?.mode === 'off' ? '' : 'Pending'
   const circuits = new Map<string, Circuit>()
   const active = new Set<string>()
+  const loading = new Set<string>()
+  const scanErrors = new Set<string>()
   const cache = new Map<string, Session[]>()
   function canonical<T extends Binding>(b: T, source = state): T {
     const owner = b.runtimeId && source.runtimeAliases?.[b.runtimeId]
@@ -112,7 +136,7 @@ export async function start(
   const isLocal = (b: Binding) => canonical(b).runtimeId === local
   function hostFor(b: Binding) {
     const id = canonical(b).runtimeId
-    return hosts.find((h) => h.runtimeId === id && state.environments?.[h.id]?.enabled)
+    return hosts.find((h) => h.runtimeId === id)
   }
   function route(b: Binding) {
     if (isLocal(b)) return run
@@ -143,6 +167,7 @@ export async function start(
     circuits.set(id, circuit)
     return circuit
   }
+  const syncCircuit = new Circuit()
   let generation = 0
   async function mirror() {
     const cfg = state.syncConfig
@@ -156,8 +181,12 @@ export async function start(
     let transportFailed = false
     const target = hosts.find(mirrorTarget)
     try {
-      if (cfg.mode === 'client' && (!target || circuits.get(target.runtimeId)?.retryAt))
-        throw Error('Offline')
+      if (cfg.mode === 'client' && (!target || syncCircuit.retryAt > Date.now())) throw Error('Offline')
+      if (target && syncCircuit.retryAt) {
+        transportFailed = true
+        await syncCircuit.probe(scoped(raw, target.id), target.liveRuntimeId === target.id ? undefined : target.liveRuntimeId)
+        transportFailed = false
+      }
       const transport: Run = target
         ? async (args, timeout) => {
             try {
@@ -181,23 +210,13 @@ export async function start(
       })
       if (!data || stopped || epoch !== generation) return
       const saved = await slot.save(data, reported, state.knownLocalRuntimeIds, state.environments)
-      if (target && !circuitFor(target.runtimeId).retryAt) circuitFor(target.runtimeId).reset()
+      if (target && epoch === generation) syncCircuit.reset()
       if (epoch === generation) syncStatus = saved ? 'Ready · ' + slot.count : 'Pending'
     } catch (error) {
-      if (transportFailed && target && epoch === generation) {
-        const circuit = circuitFor(target.runtimeId)
-        if (!circuit.retryAt) circuit.fail()
-        if (circuit.retryAt)
-          await enqueue(async () => {
-            if (epoch !== generation || stopped) return
-            const owner = state.runtimeAliases?.[target.runtimeId] ?? target.runtimeId
-            sessions = sessions.map((c) =>
-              c.runtimeId === owner ? { ...c, envOffline: true } : c
-            )
-          })
-      }
+      if (transportFailed && target && epoch === generation) syncCircuit.fail()
       if (epoch === generation)
-        syncStatus = error instanceof Error && error.message === '128 KB' ? '128 KB' : 'Pending'
+        syncStatus = error instanceof Error && error.message === '128 KB' ? '128 KB'
+          : error instanceof Error && error.message === 'Hub unavailable' && target ? 'Setup' : 'Pending'
     } finally {
       syncing = false
       if (dirty) {
@@ -216,6 +235,38 @@ export async function start(
       () => {}
     )
     return result
+  }
+
+  // The send guard must take effect even while another publication holds the queue.
+  const staleDecisionBots = new Set<string>()
+  const decisionBotKey = (envId: string, bot: string) => JSON.stringify([envId, bot])
+  const decisionHost = (c: Session) => isLocal(c) ? 'local' : hostFor(c)?.id
+  function decisionRead(envId: string) {
+    return (bot: string, success: boolean) => {
+      if (stopped) return
+      const key = decisionBotKey(envId, bot)
+      if (success) {
+        // Only a fresh session snapshot may replace an already marked decision.
+        staleDecisionBots.delete(key)
+        return
+      }
+      staleDecisionBots.add(key)
+      void enqueue(async () => {
+        if (stopped) return
+        let changed = false
+        for (const c of sessions) {
+          if (c.botName !== bot || !c.needs || c.decisionStale || decisionHost(c) !== envId) continue
+          c.decisionStale = true
+          changed = true
+        }
+        if (changed) await publish()
+      }).catch(() => orca.log('Decision status unavailable'))
+    }
+  }
+  function decisionUnavailable(c: Session) {
+    const envId = decisionHost(c)
+    return !envId || c.decisionStale || c.stale || c.envOffline ||
+      staleDecisionBots.has(decisionBotKey(envId, c.botName))
   }
 
   const failedReads = new Map<string, { sig: string; retryAt: number; delay: number }>()
@@ -335,13 +386,7 @@ export async function start(
         moved.push([old.runtimeId, h.runtimeId])
         if (!discovered) rescan.push(h)
       }
-      nextSessions = nextSessions
-        .map((c) => canonical(c, next))
-        .filter(
-          (c) =>
-            c.runtimeId === local ||
-            nextHosts.some((h) => h.runtimeId === c.runtimeId && next.environments?.[h.id]?.enabled)
-        )
+      nextSessions = nextSessions.map((c) => canonical(c, next))
       if (peers || JSON.stringify(next.runtimeAliases) !== JSON.stringify(state.runtimeAliases))
         merge(next, peers ?? [])
       if (peers && next.syncConfig) next.syncConfig.hubRepoId = repoId
@@ -378,10 +423,15 @@ export async function start(
       next.syncConfig.targetRuntimeId = nextHosts.find(
         (h) => h.id === action.targetEnvId
       )?.runtimeId
-    if (action?.kind === 'environment') {
-      const h = nextHosts.find((h) => h.id === action.id)!
-      next.environments![action.id].runtimeId = h.runtimeId
-      if (!action.enabled) nextSessions = nextSessions.filter((c) => c.runtimeId !== h.runtimeId)
+    if (local) {
+      const ids = boundIds(next)
+      const wanted = nextHosts.filter(h => needed(h, next, ids))
+      const owners = new Set(wanted.map(h => h.runtimeId))
+      nextSessions = nextSessions.filter(c => c.runtimeId === local || owners.has(c.runtimeId!))
+      if (!discovered && (action || peers)) {
+        for (const h of wanted)
+          if (!needed(h) && !rescan.includes(h)) rescan.push(h)
+      }
     }
     // 仅保留任务与盯盘会话的长回复基线。
     if (nextSessions.length || next.observations) {
@@ -518,7 +568,8 @@ export async function start(
         )
       cache.delete(previous)
     }
-    for (const h of rescan) void remote(h)
+    if (peers || discovered || action) identifyMissing()
+    for (const h of rescan) void remote(h.id)
     if (edited && !peers) schedule()
     for (const notice of notices) {
       await orca.host.call('notifications.show', notice).catch(() => orca.log('通知发送失败'))
@@ -534,12 +585,15 @@ export async function start(
     }
     snapshot = sanitizeJson({
       localRuntimeId: local,
+      discoveryFailed,
       hosts: hosts.map((h) => ({
         id: h.id,
         name: h.name,
         runtimeId: h.runtimeId,
         hostPlatform: h.hostPlatform,
-        enabled: !!state.environments?.[h.id]?.enabled,
+        enabled: needed(h),
+        loading: loading.has(h.runtimeId),
+        scanError: scanErrors.has(h.runtimeId),
         offline: !!circuits.get(h.runtimeId)?.retryAt
       })),
       syncConfig: state.syncConfig,
@@ -579,7 +633,7 @@ export async function start(
     const prev = sessions.filter(isLocal)
     const job = light
       ? syncHosts(run, prev).then((sample) => ({ sessions: sample, degraded }))
-      : syncSessions(run, prev, state.observations, onlyBot, local)
+      : syncSessions(run, prev, state.observations, onlyBot, local, false, decisionRead('local'))
     flight = job
       .then((result) =>
         enqueue(() => {
@@ -607,77 +661,139 @@ export async function start(
     return flight
   }
   const pending = new Set<string>()
-  async function remote(h: Environment, light = false, force = false) {
+  async function remote(envId: string, light = false, force = false) {
+    const h = hosts.find((host) => host.id === envId)
+    if (!h || stopped) return
     const id = h.runtimeId
-    const enabled = state.environments?.[h.id]?.enabled
-    if (stopped || !hosts.includes(h) || (!enabled && !mirrorTarget(h))) return
+    if (!needed(h)) return
     const circuit = circuitFor(id)
-    if (!enabled && !circuit.retryAt) return
     if (active.has(id)) {
-      if (force || (!light && !circuits.get(id)?.retryAt)) pending.add(id)
+      if (force || (!light && !loading.has(id) && !circuit.retryAt)) pending.add(id)
       return
     }
     if (circuit.retryAt > Date.now()) return
     active.add(id)
+    const full = !light && !circuit.retryAt
+    if (full) {
+      loading.add(id)
+      scanErrors.delete(id)
+    }
     const prev = cache.get(id) ?? []
     let sample = prev
     const client = scoped(raw, h.id)
     try {
       if (circuit.retryAt) {
-        if (await circuit.probe(client, h.liveRuntimeId ?? id)) {
-          if (enabled) pending.add(id)
-          if (mirrorTarget(h)) void mirror()
+        if (await circuit.probe(client, h.liveRuntimeId === h.id ? undefined : h.liveRuntimeId ?? id)) {
+          pending.add(id)
           return
         }
-      } else if (light) sample = await syncHosts(client, prev)
-      else {
-        const result = await syncSessions(client, prev, state.observations, undefined, id, true)
-        if (
-          result.degraded.includes('Bot 列表') ||
-          result.degraded.includes('运行态') ||
-          (result.degraded.length && result.sessions.every((c) => c.stale))
-        )
-          throw Error('Offline')
+      } else if (light) {
+        // A sidebar-only poll is not a connectivity test.
+        sample = await syncHosts(client, prev).catch(() => prev)
+      } else {
+        await enqueue(() => publish()).catch(() => orca.log('Host status unavailable'))
+        const result = await remoteSessions(client, prev, state.observations, id, async (batch) => {
+          await enqueue(async () => {
+            if (stopped || !hosts.some((x) => x.id === h.id && x.runtimeId === id) ||
+                !needed(h)) return
+            // Keep existing rich state until enrichment finishes.
+            const added = batch.filter((c) => !lookup(sessions, c))
+            if (!added.length) return
+            sessions = sessions.concat(added.map((c) => ({ ...c, envName: h.name, stale: true })))
+            await publish()
+          }).catch(() => orca.log('Chat preview unavailable'))
+        }, decisionRead(h.id))
+        if (result.partial) scanErrors.add(id)
         sample = result.sessions
+        circuit.reset()
       }
-      circuit.reset()
     } catch {
+      scanErrors.add(id)
       circuit.fail()
     } finally {
       active.delete(id)
+      loading.delete(id)
       if (!stopped)
         await enqueue(() => {
           if (!hosts.some((x) => x.id === h.id && x.runtimeId === id) || stopped)
             return Promise.resolve(snapshot)
           if (!circuit.failures) cache.set(id, sample)
-          if (!state.environments?.[h.id]?.enabled) return publish()
+          if (!needed(h)) return publish()
           const rows = sample.map((c) => ({ ...c, envName: h.name, envOffline: !!circuit.retryAt }))
           sessions = [...sessions.filter((c) => c.runtimeId !== id), ...rows]
           return publish(undefined, circuit.failures ? undefined : rows, { light })
         }).catch(() => {})
       if (pending.delete(id)) {
         const current = hosts.find((x) => x.runtimeId === id)
-        if (current) void remote(current)
+        if (current) void remote(current.id)
       }
     }
   }
-  function remotes(light = false) {
-    for (const h of hosts) void remote(h, light)
+  // Key successful probes by the advertised identity and unresolved bindings.
+  // A status result must not invalidate its own cooldown on the next discovery.
+  const advertised = new Map<string, { runtimeId: string; installationId?: string; confirmed?: string }>()
+  const probes = new Map<string, { key: string; retryAt: number }>()
+  async function identify(h: Environment, missing: string[]) {
+    const key = JSON.stringify([h.installationId, advertised.get(h.id)?.runtimeId, missing])
+    const previous = probes.get(h.id)
+    if (previous?.key === key && previous.retryAt > Date.now()) return
+    const probe = { key, retryAt: Infinity }
+    probes.set(h.id, probe)
+    try {
+      const live = runtime(await scoped(raw, h.id)(['status', '--json']))
+      if (!validId(live)) throw Error('Missing runtime')
+      if (live === local || live === h.liveRuntimeId) return
+      await enqueue(async () => {
+        if (stopped || probes.get(h.id) !== probe) return
+        const entry = advertised.get(h.id)
+        if (entry) entry.confirmed = live
+        await publish(undefined, undefined, { discovered: hosts.map(x =>
+          x.id === h.id ? { ...x, liveRuntimeId: live } : x) })
+        const current = hosts.find(x => x.id === h.id)
+        if (current && !active.has(current.runtimeId)) void remote(h.id)
+      })
+    } catch {
+      probe.retryAt = Date.now() + 30000
+    }
   }
-  let discovering = false
-  async function discoverHosts() {
-    if (!local || discovering || stopped) return
-    discovering = true
+  function identifyMissing() {
+    const unknown = boundIds(state)
+    for (const h of hosts) unknown.delete(h.runtimeId)
+    const missing = [...unknown].sort()
+    for (const id of probes.keys())
+      if (!missing.length || !hosts.some(h => h.id === id)) probes.delete(id)
+    if (missing.length) for (const h of hosts) void identify(h, missing)
+  }
+  function remotes(light = false) {
+    for (const h of hosts) void remote(h.id, light)
+  }
+  let discovering: Promise<void> | undefined
+  function discoverHosts() {
+    if (!local || stopped) return Promise.resolve()
+    return discovering ??= refreshHosts().finally(() => { discovering = undefined })
+  }
+  async function refreshHosts() {
     try {
       const list = await discover(raw)
+      discoveryFailed = false
       if (stopped) return
-      await enqueue(() => publish(undefined, undefined, {
-        discovered: list.map((h) => resolveHost(h, state))
-      }))
+      await enqueue(() => {
+        for (const id of advertised.keys())
+          if (!list.some(h => h.id === id)) advertised.delete(id)
+        const discovered = list.map(h => {
+          const prior = advertised.get(h.id)
+          // A stale environment list must not undo a more recent online check.
+          if (prior?.confirmed && prior.runtimeId === h.runtimeId && prior.installationId === h.installationId)
+            return resolveHost({ ...h, runtimeId: prior.confirmed }, state)
+          advertised.set(h.id, { runtimeId: h.runtimeId, installationId: h.installationId })
+          return resolveHost(h, state)
+        })
+        return publish(undefined, undefined, { discovered })
+      })
     } catch {
+      discoveryFailed = true
+      if (!stopped) await enqueue(() => publish())
       orca.log('Environment list unavailable')
-    } finally {
-      discovering = false
     }
     remotes()
   }
@@ -685,7 +801,7 @@ export async function start(
     if (isLocal(b)) void refresh(b.botName).catch(() => orca.log('刷新失败'))
     else {
       const h = hostFor(b)
-      if (h) void remote(h, false, true)
+      if (h) void remote(h.id, false, true)
     }
   }
   const ready = enqueue(() => publish())
@@ -697,7 +813,9 @@ export async function start(
     if (!target) return sanitizeJson({ messages: [] })
     return sanitizeJson(await readSession(target.run, target.id).catch(() => ({ messages: [] })))
   })
-  orca.panels.handle('hub.sync', async () => {
+  orca.panels.handle('hub.sync', async (input) => {
+    // An unloaded panel cannot renew the preview lease.
+    if (pickerHost && input?.picker === pickerHost) pickerUntil = Date.now() + 20000
     if (fixture || flight || !sessions.some(isLocal)) return false
     await refresh(undefined, true)
     return true
@@ -733,7 +851,7 @@ export async function start(
         if (action.kind === 'decide') {
           if (busy || delivered.has(JSON.stringify([key, event]))) return
           const item = c?.needs?.items?.find((i) => i.eventId === event)
-          if (!item || !c || c.stale || c.envOffline) throw Error('Decision unavailable')
+          if (!item || !c || decisionUnavailable(c)) throw Error('Decision unavailable')
           text = answer(item, action, state.settings?.language)
         } else {
           if (action.kind === 'status') {
@@ -757,6 +875,9 @@ export async function start(
       if (!target) return snapshot
       const { client, lock, text } = target
       try {
+        // A read can fail after reservation but before this continuation runs.
+        if (action.kind === 'decide' && decisionUnavailable(lock.session))
+          throw Error('Decision unavailable')
         await sendMessage(client, lock.session.chatId, text)
         if (action.kind === 'status') statusAt.set(bindingKey(canonical(lock.session)), Date.now())
         const result =
@@ -775,22 +896,51 @@ export async function start(
         replying.delete(lock)
       }
     }
-    if (action.kind === 'environment' || action.kind === 'mirror') {
-      const id = action.kind === 'environment' ? action.id : action.targetEnvId
-      const h = hosts.find((h) => h.id === id)
-      if (!local || (!h && (action.kind === 'environment' || action.mode === 'client')))
+    if (action.kind === 'environment') {
+      const request = ++pickerGeneration
+      // Discovery may replace every host object while this action waits in the queue.
+      const toggle = () => enqueue(async () => {
+        if (request !== pickerGeneration) return snapshot
+        const host = hosts.find((h) => h.id === action.id)
+        if (!action.enabled) {
+          if (pickerHost === action.id) pickerHost = ''
+          return publish()
+        }
+        if (!host || !local) return
+        pickerHost = action.id
+        pickerUntil = Date.now() + 20000
+        circuitFor(host.runtimeId).reset()
+        scanErrors.delete(host.runtimeId)
+        const result = await publish()
+        void remote(action.id, false, true)
+        return result
+      })
+      const result = await toggle()
+      if (result) return result
+      // Discovery itself publishes through this queue, so await it outside the lock.
+      await discoverHosts()
+      const retry = await toggle()
+      if (!retry) throw Error('Unknown host')
+      return retry
+    }
+    if (action.kind === 'mirror') {
+      if (!local || (action.mode === 'client' && !hosts.some((h) => h.id === action.targetEnvId)))
         throw Error('Unknown host')
-      if (action.kind === 'mirror') {
-        if (!['off', 'hub', 'client'].includes(action.mode)) throw Error('Unknown mode')
-        generation++
-        syncStatus = action.mode === 'off' ? '' : 'Pending'
-      }
+      if (!['off', 'hub', 'client'].includes(action.mode)) throw Error('Unknown mode')
+      syncCircuit.reset()
+      const target = hosts.find(h => h.id === action.targetEnvId)
+      if (target) circuitFor(target.runtimeId).reset()
+      generation++
+      syncStatus = action.mode === 'off' ? '' : 'Pending'
       const result = await enqueue(() => publish(action))
-      if (action.kind === 'environment' && h) void remote(h)
-      else schedule()
+      schedule()
       return result
     }
     if (action.kind === 'refresh') {
+      syncCircuit.reset()
+      for (const h of hosts)
+        if (needed(h) && circuits.get(h.runtimeId)?.retryAt)
+          circuitFor(h.runtimeId).reset()
       void discoverHosts()
       void mirror()
       return refresh()
@@ -878,16 +1028,31 @@ export async function start(
       urgent ? 120 : 800
     )
   })
+  async function autoConnect() {
+    if (!detectHub || !local || state.syncConfig?.mode !== 'off' || state.localSyncPaused ||
+        !(await detectHub())) return
+    await enqueue(async () => {
+      if (stopped || state.syncConfig?.mode !== 'off' || state.localSyncPaused) return
+      generation++
+      syncStatus = 'Pending'
+      await publish({ kind: 'mirror', mode: 'hub', targetEnvId: null })
+      schedule()
+    })
+  }
   const poll = setInterval(() => {
+    void autoConnect().catch(() => orca.log('Panel sync detection unavailable'))
     sync()
     void discoverHosts()
   }, 30000)
   const quick = setInterval(() => remotes(true), 12000)
   const retry = setInterval(() => {
-    for (const h of hosts) if (circuits.get(h.runtimeId)?.retryAt) void remote(h)
+    for (const h of hosts) if (circuits.get(h.runtimeId)?.retryAt) void remote(h.id)
   }, 1000)
   const replicate = setInterval(() => void mirror(), 15000)
-  void discoverHosts().then(() => mirror())
+  void Promise.all([autoConnect(), discoverHosts()]).then(() => {
+    clearTimeout(syncTimer)
+    return mirror()
+  }).catch(() => orca.log('Panel sync unavailable'))
   const tick = setInterval(
     () => void enqueue(() => publish()).catch(() => orca.log('提醒检查失败')),
     15000
@@ -917,5 +1082,5 @@ export default async function activate(orca: OrcaWorkerApi) {
       },
       fixture as Session[]
     )
-  return start(orca, cli(), undefined, true)
+  return start(orca, cli(), undefined, true, localHubPresent)
 }

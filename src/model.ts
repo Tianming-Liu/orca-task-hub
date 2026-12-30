@@ -75,11 +75,14 @@ export function apply(state: State, action: Action, sessions: Session[], now: nu
     case 'environment':
       ;(state.environments ??= {})[action.id] = {
         ...state.environments?.[action.id],
-        enabled: action.enabled
+        enabled: action.enabled,
+        disabled: !action.enabled
       }
       return
     case 'mirror':
-      state.syncConfig = { mode: action.mode, targetEnvId: action.targetEnvId }
+      state.localSyncPaused = action.mode === 'off'
+      if (state.syncConfig?.mode !== action.mode || state.syncConfig.targetEnvId !== action.targetEnvId)
+        state.syncConfig = { mode: action.mode, targetEnvId: action.targetEnvId }
       return
     case 'dismiss-decision': {
       const c = lookup(sessions, action.binding)
@@ -487,7 +490,7 @@ export function evaluate(
   let authCount = 0
   for (const { c } of rows as { c: Session }[]) {
     const key = bindingKey(c)
-    if (c.stale || c.envOffline) {
+    if (c.stale || c.envOffline || c.authKnown === false) {
       if (previous.has(key)) retained.push(key)
       continue
     }

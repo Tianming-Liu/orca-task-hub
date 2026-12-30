@@ -140,7 +140,10 @@ async function runAction(action, { closeModal = false, isRefresh = false } = {})
         : '任务已保存，排期请求发送失败，请点击重排期重试。'
     state.snapshot = next
     state.loading = false
-    if (closeModal) state.modal = null
+    if (closeModal) {
+      releasePicker()
+      state.modal = null
+    }
     if (action.kind === 'create') {
       state.tab = 'all'
       state.bucketFilter = 'all'
@@ -174,6 +177,7 @@ function openTaskModal(taskId = null, binding = null) {
   const task = taskId ? s.tasks.find((t) => t.id === taskId) : null
   state.modal = {
     kind: 'task',
+    host: state.modal?.host,
     taskId: task?.id ?? null,
     draft: {
       title: task?.alias || task?.title || lookupSession(s.sessions, binding)?.title || '',
@@ -202,6 +206,7 @@ function openRulesModal() {
 
 function closeModal() {
   if (!state.modal) return
+  releasePicker()
   state.modal = null
   renderModal()
 }
@@ -657,12 +662,14 @@ function decisionAddon(c, pending) {
           ${
             state.sending.has(key)
               ? tag(tr('提交中…'))
-              : button('submit-answer', tr('确认'), {
-                  disabled: !canSubmitAnswer(draft),
-                  icon: 'enter',
-                  variant: 'urgent',
-                  data: { key }
-                })
+              : c.decisionStale
+                ? tag(english() ? 'Awaiting refresh' : '等待刷新')
+                : button('submit-answer', tr('确认'), {
+                    disabled: !canSubmitAnswer(draft),
+                    icon: 'enter',
+                    variant: 'urgent',
+                    data: { key }
+                  })
           }
         </div>
       </div>`
@@ -713,8 +720,7 @@ function pickerRows(query) {
     state.snapshot.sessions
       .filter(
         (c) =>
-          (!state.modal?.host ||
-            state.modal.host === (c.runtimeId || state.snapshot.localRuntimeId)) &&
+          onSelectedHost(c) &&
           [envLabel(c), c.botName, c.title, c.lastSaid, c.lastAsked]
             .join(' ')
             .toLowerCase()
@@ -992,50 +998,94 @@ function field(name, content, id = '', hint = '') {
 function syncControls(s) {
   if (!s.localRuntimeId) return ''
   const en = english()
-  const hub = s.syncConfig?.mode === 'hub'
-  const toggle = (action, text, pressed, id = '') =>
-    button(action, text, { pressed, small: true, data: { id } })
-  const status = s.syncStatus?.startsWith('Ready')
-    ? (en ? 'Ready · ' : '就绪 · ') +
-      s.syncStatus.split(' · ')[1] +
-      (en ? (s.syncStatus.endsWith(' · 1') ? ' slot' : ' slots') : ' 个槽位')
-    : s.syncStatus === 'Pending'
-      ? en
-        ? 'Waiting for hub'
-        : '等待同步中心'
-      : s.syncStatus === '128 KB'
-        ? en
-          ? 'Sync paused · 128 KB limit'
-          : '同步暂停 · 128 KB 上限'
-        : s.syncStatus
+  const cfg = s.syncConfig || { mode: 'off' }
+  const target = s.hosts?.find(h => h.id === cfg.targetEnvId)
+  const option = (mode, text, id = '') => button('sync-location', text, {
+    small: true, radio: true, title: text, data: { mode, id },
+    pressed: cfg.mode === mode && (!id || cfg.targetEnvId === id)
+  })
+  let status = ''
+  const count = s.syncStatus?.split(' · ')[1]
+  if (s.syncStatus?.startsWith('Ready'))
+    status = en ? `Synced · ${count} device${count === '1' ? '' : 's'}` : `已同步 · ${count} 台设备`
+  else if (s.syncStatus === 'Setup' && target)
+    status = en ? `Click "This Mac" once in @${target.name} Panel Sync` : `请先在 @${target.name} 的面板同步中点一次「本机」`
+  else if (s.syncStatus === '128 KB')
+    status = en ? 'Sync paused · 128 KB limit' : '同步暂停 · 128 KB 上限'
+  else if (cfg.mode !== 'off')
+    status = cfg.mode === 'client' && (!target || target.offline)
+      ? (en ? 'Computer unavailable' : '电脑暂时离线') : (en ? 'Waiting to sync…' : '等待同步…')
   return `<section class="tui-sync">
-    <strong>${en ? 'ENVIRONMENTS & SYNC' : '远程环境与跨机同步'}</strong>
-    <div><span>${en ? 'Local Sync Hub' : '本机同步中心'}</span>${toggle('hub-mode', hub ? (en ? 'ON' : '开') : en ? 'OFF' : '关', hub)}</div>
-    ${status ? `<small>${esc(status)}</small>` : ''}
-    ${
-      s.hosts
-        ?.map(
-          (h) => `<div>
-      <span class="ui-truncate" title="${esc(h.name)}">@${esc(h.name)}</span>
-      <small>${h.offline ? (en ? 'OFFLINE' : '离线') : h.enabled ? (en ? 'ON' : '开') : ''}</small>
-      ${toggle('sessions-mode', en ? 'Sessions' : '会话', h.enabled, h.id)}
-      ${toggle('client-mode', en ? 'Mirror' : '镜像同步', s.syncConfig?.targetEnvId === h.id, h.id)}
-    </div>`
-        )
-        .join('') || (en ? 'No paired environments' : '暂无配对环境')
-    }
-    </section>`
+    <strong>${en ? 'PANEL SYNC' : '跨设备面板同步'}</strong>
+    <small>${en ? 'Keep watched sessions, pins, read state, and tasks in sync across Macs' : '让多台电脑的盯盘、置顶、已读与任务排期保持一致'}</small>
+    <div class="tui-host-filter">${option('off', en ? 'Off' : '关闭')}${option('hub', en ? 'This Mac' : '本机')}${(s.hosts || []).map(h => option('client', '@' + h.name, h.id)).join('')}</div>
+    ${status ? `<div><small>${esc(status)}</small>${['Setup', 'Pending'].includes(s.syncStatus) ?
+      button('sync-retry', en ? 'Retry' : '重试', { small: true }) : ''}</div>` : ''}
+  </section>`
 }
 
-function hostFilter(s, m) {
-  const enabled = s.hosts?.filter((h) => h.enabled)
-  if (!enabled?.length) return ''
-  const options = [
-    ['', english() ? 'All' : '全部'],
-    [s.localRuntimeId, english() ? 'Local' : '本机'],
-    ...enabled.map((h) => [h.runtimeId, '@' + h.name])
-  ]
-  return `<div class="tui-host-filter">${options.map(([id, name]) => button('filter-host', name, { small: true, pressed: (m.host || '') === id, data: { id }, title: name })).join('')}</div>`
+function pickerHosts(s, m) {
+  const en = english()
+  const chip = (id, name) => button('scan-host', name, {
+    small: true, title: name, pressed: (m.host || '') === id, data: { id }
+  })
+  const h = s.hosts?.find(x => x.id === m.host)
+  const failed = h?.offline || h?.scanError
+  const loading = h && (h.loading || (m.requesting && !failed))
+  const status = loading ? (en ? 'Loading @' : '正在读取 @') + h.name + '…'
+    : failed ? (en ? 'Chat list unavailable or incomplete' : '会话列表读取失败或不完整')
+    : s.discoveryFailed || (m.host && !h) ? (en ? 'Host list unavailable' : '主机列表读取失败') : ''
+  const retry = failed ? button('scan-host', en ? 'Retry' : '重试', { small: true, data: { id: h.id } })
+    : button('refresh', en ? 'Retry' : '重试', { small: true })
+  return (s.hosts?.length ? `<div class="tui-host-filter">${chip('', en ? 'Local' : '本机')}${s.hosts.map(x => chip(x.id, '@' + x.name)).join('')}</div>` : '') +
+    (status ? `<div class="picker-host" role="status"><span>${esc(status)}</span>${loading ? '' : retry}</div>` : '')
+}
+
+function onSelectedHost(c) {
+  const s = state.snapshot
+  const id = state.modal?.host
+  if (!id) return !c.runtimeId || !s.localRuntimeId || c.runtimeId === s.localRuntimeId
+  return !!c.runtimeId && c.runtimeId === s.hosts?.find(h => h.id === id)?.runtimeId
+}
+
+function releasePicker() {
+  const id = state.modal?.host
+  if (id) void window.orca.plugin.request('hub.act', { kind: 'environment', id, enabled: false }).catch(() => {})
+}
+
+function refreshPicker() {
+  const m = state.modal
+  if (!m || !['task', 'picker'].includes(m.kind)) return
+  const bar = els.modal.querySelector('#picker-hosts')
+  if (!bar) return
+  bar.innerHTML = pickerHosts(state.snapshot, m)
+  if (m.kind === 'task') {
+    const select = els.modal.querySelector('#modal-binding')
+    if (select) {
+      const options = bindingOptions(state.snapshot, m.draft)
+      if (m.lastSelect !== select || m.lastOptions !== options) {
+        select.innerHTML = options
+        m.lastSelect = select
+        m.lastOptions = options
+      }
+    }
+    return
+  }
+  const results = els.modal.querySelector('#results')
+  if (!results) return
+  const scroll = results.scrollTop
+  m.query = els.modal.querySelector('#query')?.value ?? ''
+  results.innerHTML = pickerRows(m.query)
+  results.scrollTop = scroll
+}
+
+function bindingOptions(s, d) {
+  const key = d.binding && bindingKey(d.binding)
+  const rows = s.sessions.filter(onSelectedHost)
+  if (key && !rows.some(c => bindingKey(c) === key))
+    rows.unshift(lookupSession(s.sessions, d.binding) || { ...d.binding, title: d.binding.chatId })
+  return `<option value="-" ${!key ? 'selected' : ''}>${tr('无绑定（独立任务）')}</option>` +
+    rows.map(c => `<option value="${esc(bindingKey(c))}" ${key === bindingKey(c) ? 'selected' : ''}>[${esc(envLabel(c) + c.botName)}] ${esc(c.title)}</option>`).join('')
 }
 
 function renderRules(m, s) {
@@ -1114,7 +1164,7 @@ function renderModal() {
     els.modal.innerHTML = `<div class="tui-modal" role="dialog" aria-modal="true">
       ${modalHeader(tr('加入会话'), 'plus')}
       ${m.error ? esc(m.error) : ''}
-      ${hostFilter(s, m)}
+      <div id="picker-hosts">${pickerHosts(s, m)}</div>
       ${input('query', 'query', m.query || '', tr('搜索 Bot、标题或摘要…'))}
       <div class="tui-modal-body" id="results">${pickerRows(m.query || '')}</div></div>`
     return
@@ -1129,16 +1179,8 @@ function renderModal() {
   const options = slots(s.now, s.settings, !!d.binding)
   if (!options.some((o) => o.id === d.targetSlot))
     d.targetSlot = task && task.targetAt && !m.changed ? undefined : options[0].id
-  const bindings = `<select id="modal-binding" class="ui-input" name="binding">
-    <option value="-" ${!d.binding ? 'selected' : ''}>${tr('无绑定（独立任务）')}</option>
-    ${s.sessions
-      .map((c) => {
-        const key = bindingKey(c)
-        const selected = d.binding && bindingKey(d.binding) === key
-        return `<option value="${esc(key)}" ${selected ? 'selected' : ''}>[${esc(envLabel(c) + c.botName)}] ${esc(c.title)}</option>`
-      })
-      .join('')}
-  </select>`
+  const bindings = `<div id="picker-hosts">${pickerHosts(s, m)}</div>
+    <select id="modal-binding" class="ui-input" name="binding">${bindingOptions(s, d)}</select>`
   els.modal.innerHTML = `
     <form class="tui-modal" id="task-modal-form" role="dialog" aria-modal="true" aria-label="${task ? tr('编辑任务') : tr('新建任务')}">
       ${modalHeader(task ? tr('编辑任务') : tr('新建任务'), task ? 'edit' : 'plus')}
@@ -1175,27 +1217,28 @@ function handleAction(el) {
   const action = el.dataset.action
   const s = state.snapshot
   switch (action) {
-    case 'filter-host':
-      state.modal.query = els.modal.querySelector('#query')?.value || ''
-      state.modal.host = el.dataset.id
-      return renderModal()
-    case 'sessions-mode': {
+    case 'scan-host': {
+      const m = state.modal
       const id = el.dataset.id
-      return runAction({
-        kind: 'environment',
-        id,
-        enabled: !s.hosts.find((h) => h.id === id)?.enabled
-      }).then(renderModal)
+      const prior = m.host
+      m.host = id
+      m.requesting = !!id
+      refreshPicker()
+      if (!id && !prior) return
+      return runAction({ kind: 'environment', id: id || prior, enabled: !!id }).then(() => {
+        if (state.modal !== m || m.host !== id) return
+        m.requesting = false
+        refreshPicker()
+      })
     }
-    case 'hub-mode':
-    case 'client-mode': {
-      const hub = action === 'hub-mode'
-      const off = hub ? s.syncConfig.mode === 'hub' : s.syncConfig.targetEnvId === el.dataset.id
-      return runAction({
-        kind: 'mirror',
-        mode: off ? 'off' : hub ? 'hub' : 'client',
-        targetEnvId: off || hub ? null : el.dataset.id
-      }).then(renderModal)
+    case 'sync-retry':
+    case 'sync-location': {
+      const retry = action === 'sync-retry'
+      const mode = retry ? s.syncConfig.mode : el.dataset.mode
+      const targetEnvId = retry ? s.syncConfig.targetEnvId : el.dataset.id || null
+      return runAction({ kind: 'mirror', mode, targetEnvId }).then(() => {
+        if (state.modal?.kind === 'rules') renderModal()
+      })
     }
     case 'set-preset':
       if (!PRESETS.includes(el.dataset.preset)) return
@@ -1449,6 +1492,13 @@ function handleAction(el) {
   }
 }
 
+// Keep native IME pre-edit and selection intact. Keyboard focus still follows Tab.
+els.modal.addEventListener('mousedown', (event) => {
+  if (event.button === 0 && document.activeElement?.id === 'query' &&
+      event.target.closest('[data-action="scan-host"], [data-action="refresh"]'))
+    event.preventDefault()
+})
+
 document.addEventListener('click', (event) => {
   if (event.target === els.modal) {
     closeModal()
@@ -1580,15 +1630,17 @@ function bootstrap() {
   window.orca?.on?.('theme', (theme) => syncTheme(theme?.colorScheme))
   const syncHost = () => {
     if (document.visibilityState === 'visible')
-      void window.orca.plugin.request('hub.sync').catch(() => {})
+      void window.orca.plugin.request('hub.sync', { picker: state.modal?.host || '' }).catch(() => {})
   }
   document.addEventListener?.('visibilitychange', syncHost)
   window.addEventListener?.('focus', syncHost)
+  window.addEventListener?.('pagehide', releasePicker)
   window.setInterval?.(syncHost, 4500)
   window.orca?.plugin?.on?.('hub.changed', (snapshot) => {
     state.snapshot = snapshot
     state.loading = false
     renderAll({ preserveModal: Boolean(state.modal) })
+    refreshPicker()
     if (state.modal?.kind === 'rules') {
       const section = els.modal.querySelector?.('.tui-sync')
       if (section) section.outerHTML = syncControls(snapshot)

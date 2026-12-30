@@ -82,6 +82,8 @@ export type Question = {
 }
 export type Session = Binding & {
   decisionSig?: string
+  decisionStale?: boolean
+  authKnown?: boolean
   envName?: string
   envOffline?: boolean
   title: string
@@ -118,6 +120,8 @@ export type Environment = {
   liveRuntimeId?: string
   installationId?: string
   hostPlatform?: string
+  loading?: boolean
+  scanError?: boolean
   offline?: boolean
   enabled?: boolean
 }
@@ -135,6 +139,7 @@ export type State = {
   environments?: Record<
     string,
     {
+      disabled?: boolean
       enabled: boolean
       runtimeId?: string
       installationId?: string
@@ -142,6 +147,7 @@ export type State = {
     }
   >
   runtimeAliases?: Record<string, string>
+  localSyncPaused?: boolean
   syncConfig?: SyncConfig
   mirror?: import('./sync').Mirror
   seq?: number
@@ -176,6 +182,7 @@ export type State = {
 export type Snapshot = State & {
   planSendFailed?: boolean
   hosts?: Environment[]
+  discoveryFailed?: boolean
   syncStatus?: string
   sessions: Session[]
   degraded: string[]
@@ -255,7 +262,7 @@ export const unread = (task: Task, session?: Session) =>
 declare module 'orca' {
   interface PluginRequests {
     'hub.read': { input: Binding; output: Transcript }
-    'hub.sync': { output: boolean }
+    'hub.sync': { input: { picker?: string } | undefined; output: boolean }
     'hub.get': { output: Snapshot }
     'hub.act': { input: Action; output: Snapshot }
   }

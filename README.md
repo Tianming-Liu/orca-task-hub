@@ -44,12 +44,12 @@ When bots run in separate Orca workspaces and on paired hosts, checking each cha
 - Schedule alerts cover explicit deadline risks and stalled progress only. **Dismiss** hides the current Decision across paired hosts without replying. **Status?** asks for progress and refreshed checklists without interrupting background work.
 - **To Watch** keeps the chat on the Active watch list and deletes the task and its schedule on paired hosts.
 
-### 4. Paired-Host Mirror Sync & Pluggable TUI Presets
+### 4. Panel Sync & TUI Presets
 
 ![Notification rules and paired hosts alongside Checkout, Mono and Soft cards](media/feature-04-sync-themes.png)
 
-- **Sessions** makes remote conversations available in the session picker. **Mirror** shares pins, watches, ignored chats, read markers, tasks, bindings, grouping, sorting and reminder rules.
-- In **Notification rules**, adjust P0–P3 alerts and switch between EN and CN. Language, Follow and host selections stay local.
+- Open **+ ADD SESSION** or the task binding picker. Choose **Local** or a paired **@computer**, then select a Bot chat. Home is included. Results appear as they load, and **Retry** reconnects immediately. Standalone SSH terminals have no Bot chat to watch.
+- Watching a remote chat works without panel sync. Background scans run only for a selected source, watched chats, open task bindings or the sync destination. Language, Follow and the destination stay local.
 - Preview **Checkout**, **Mono** or **Soft** without changing the layout. To add a preset, define its colors in `src/styles/presets.css` and register it in `src/panel-ui.js`.
 
 ## Installation & Paired-Machine Sync Setup
@@ -61,8 +61,8 @@ orca plugin install Tianming-Liu/orca-task-hub
 ```
 
 1. Install Task Hub on both machines. On the secondary machine, pair the primary host as a remote environment in Orca.
-2. On the primary machine, click the two-slider icon in the Task Hub toolbar to open **Notification rules**. Under **Environments & Sync**, enable **Local Sync Hub**. Keep the plugin running.
-3. On the secondary machine, enable **Sessions** and **Mirror** for that host. Select one hub only. Allow a few 15-second cycles for the first sync.
+2. In **Notification rules → Panel Sync** on the secondary Mac, select the primary **@computer**. If prompted, choose **This Mac** once on the primary, then click **Retry** on the secondary. Keep Task Hub running on both Macs.
+3. A computer with a recognized local sync repository connects automatically at startup or within 30 seconds. **Off** pauses sync across restarts. **This Mac** resumes sharing from this computer. Allow a few 15-second cycles for the first exchange. Watches, pins, ignored chats, read state, tasks, schedules, grouping, sorting and reminder rules sync together.
 
 Sync uses Orca’s paired connection without a third-party cloud. The hub creates a hidden Git repository at `~/.orca/plugin-data/task-hub-sync/hub-repo` and stores one snapshot per persistent writer ID (retained across Orca restarts) in a worktree comment (`worktree set --comment`). Offline hosts keep their cached list and retry independently. On reconnect, a hybrid logical clock (HLC) resolves conflicts per key. Compact deletion markers prevent old records from reappearing.
 

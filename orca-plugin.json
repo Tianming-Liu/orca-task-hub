@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "task-hub",
   "name": "Task Hub",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Co-manage cross-bot sessions in one TUI sidebar: switch workspaces seamlessly, answer decisions and reply inline.",
   "engines": {
     "orca": ">=1.4.248"
@@ -72,8 +72,8 @@
     },
     {
       "path": "media/feature-04-sync-themes.png",
-      "caption": "Mirror paired hosts and choose a preset",
-      "alt": "Notification rules, language, @MacStudio mirroring and an offline @CloudVM beside Checkout, Mono and Soft cards"
+      "caption": "Sync your panel and choose a preset",
+      "alt": "Panel Sync with a paired Mac selected beside Checkout, Mono and Soft cards"
     }
   ]
 }

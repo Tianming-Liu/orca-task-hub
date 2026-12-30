@@ -24,7 +24,7 @@ import { execFile } from 'node:child_process'
 // @ts-ignore Node APIs supplied by trusted-worker
 import { promisify } from 'node:util'
 // @ts-ignore Node APIs supplied by trusted-worker
-import { mkdir, realpath, readdir } from 'node:fs/promises'
+import { mkdir, realpath, readdir, readFile, writeFile, lstat } from 'node:fs/promises'
 // @ts-ignore Node APIs supplied by trusted-worker
 import { homedir } from 'node:os'
 // @ts-ignore Node APIs supplied by trusted-worker
@@ -947,6 +947,30 @@ function slotName(id: string) {
   return 'slot-' + id.slice(0, 8)
 }
 
+// Existing installations have the dedicated initial commit in the main reflog.
+// Use a durable private marker too, since Git can expire old reflog entries.
+export async function localHubPresent(path = repo) {
+  try {
+    const dir = join(path, '.git')
+    if (await realpath(dir) !== dir) return false
+    for (const name of ['objects', 'refs'])
+      if (!(await lstat(join(dir, name))).isDirectory()) return false
+    async function small(name: string) {
+      const file = join(dir, name)
+      const stat = await lstat(file)
+      if (!stat.isFile() || stat.size > 65536 || await realpath(file) !== file) return ''
+      return await readFile(file, 'utf8') as string
+    }
+    if ((await small('HEAD')).trim() !== 'ref: refs/heads/main') return false
+    if ((await small(marker).catch(() => '')) === marker) return true
+    return /^0{40} [0-9a-f]{40} Task Hub <task-hub@localhost> [0-9]+ [+-][0-9]{4}\tcommit \(initial\): Task Hub sync$/m.test(
+      await small('logs/HEAD')
+    )
+  } catch {
+    return false
+  }
+}
+
 async function prepare() {
   await mkdir(repo, { recursive: true, mode: 0o700 })
   if ((await realpath(repo)) !== repo) throw Error('Unexpected repository path')
@@ -1071,8 +1095,16 @@ export async function slots(run: Run, writer: string, hub: boolean, expected?: s
         '--json'
       ])
   }
-  if (!project || (expected && project.id !== expected)) throw Error('Hub unavailable')
-  return readSlots(run, writer, hub, project.id, identity)
+  if (!project) throw Error('Hub unavailable')
+  if (expected && project.id !== expected) throw Error('Repository changed')
+  const result = await readSlots(run, writer, hub, project.id, identity)
+  if (hub) {
+    const dir = join(repo, '.git')
+    if (await realpath(dir) !== dir) throw Error('Unexpected Git directory')
+    await writeFile(join(dir, marker), marker, { flag: 'wx', mode: 0o600 })
+      .catch((error: { code: string }) => { if (error.code !== 'EEXIST') throw error })
+  }
+  return result
 }
 
 // Separate provisioning from snapshot I/O so migrations can run entirely in memory.
@@ -1196,14 +1228,37 @@ export async function readSlots(run: Run, writer: string, hub: boolean, repoId: 
     writers.set(id, [...targets][0])
     if (retired[id]) indexed.delete(slotName(id))
   }
+  // A paired server may have no Task Hub writer at all. Collect its ordered
+  // history separately so traversal order cannot resolve competing claims.
+  const unowned = new Map<string, Set<string>>()
   for (const group of legacyGroups) {
     const eligible = group.filter((id) => (candidates.get(id)?.size ?? 0) <= 1)
     const ids = [...new Set(eligible.map((id) => writers.get(id) ?? id))]
     const active = ids.filter((id) => machines.has(id))
     if (active.length > 1) continue
     const target = active[0] ?? ids.filter((id) => owners.has(id)).at(-1)
-    if (!target) continue
+    if (!target) {
+      if (group.some(id => writers.has(id) || indexed.has(slotName(id)) ||
+          claims.has(id) || indirect.has(id) || candidates.has(id))) continue
+      const latest = group.at(-1)!
+      for (const id of group) {
+        if (id === latest) continue
+        if (!unowned.has(id)) unowned.set(id, new Set())
+        unowned.get(id)!.add(latest)
+      }
+      continue
+    }
     for (const id of ids) if (!machines.has(id)) writers.set(id, target)
+  }
+  // Resolve successive rotations only along unambiguous, acyclic paths.
+  for (const id of unowned.keys()) {
+    const path = new Set<string>()
+    let target = id
+    while (!path.has(target) && unowned.get(target)?.size === 1) {
+      path.add(target)
+      target = unowned.get(target)!.values().next().value!
+    }
+    if (!unowned.has(target) && !writers.has(target)) writers.set(id, target)
   }
   // A direct runtime claim may itself point at a writer just canonicalized above.
   for (const [id, target] of writers) {
@@ -1341,10 +1396,15 @@ export function reconcileHosts(s: State, hosts: Environment[], writers = new Map
     if (replaced && s.syncConfig?.mode === 'client' && s.syncConfig.targetEnvId === h.id)
       s.syncConfig = { mode: 'off', targetEnvId: null }
     const config = replaced || !prior ? { enabled: false } : prior
+    if (config.disabled) config.enabled = false
     configs[h.id] = config
     config.installationId = h.installationId ?? config.installationId
     config.runtimeId ??= live
-    config.seenRuntimeIds = historyIds(config.seenRuntimeIds ?? [config.runtimeId], live)
+    // Missing metadata is not a rotation back to the pairing placeholder.
+    const previous = config.seenRuntimeIds ?? [config.runtimeId]
+    config.seenRuntimeIds = live === h.id
+      ? historyIds([h.id, ...historyIds(previous).filter(id => id !== h.id).slice(-63)])
+      : historyIds(previous, live)
   }
   const installations = new Map<string, string>()
   for (const config of Object.values(configs)) {

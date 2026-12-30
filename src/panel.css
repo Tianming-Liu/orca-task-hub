@@ -556,7 +556,9 @@ button.tui-title:hover { color: var(--ink-primary); text-decoration: underline; 
 .tui-sync { display: grid; gap: var(--sp-1h); min-width: 0; margin-block: var(--sp-2); }
 .tui-sync > div, .tui-host-filter { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; }
 .tui-sync > div { flex-wrap: wrap; }
-.tui-sync > div > span { flex: 1; min-width: 6ch; }
+.tui-sync small, .picker-host span { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.tui-sync > div > small { flex: 1; }
+#picker-hosts .tui-host-filter { padding-block: var(--sp-1); }
 .tui-sync small { color: var(--ink-muted); }
 .tui-host-filter { flex-wrap: wrap; max-height: 7em; overflow-y: auto; }
 .tui-host-filter .ui-btn { min-width: 0; max-width: 100%; }
@@ -590,3 +592,7 @@ button.tui-title:hover { color: var(--ink-primary); text-decoration: underline; 
   .ui-preview-actions { gap:var(--sp-1); }
 }
 .tui-modal-foot { padding-right: var(--sp-3); }
+
+#picker-hosts { max-height: 32vh; overflow: auto; flex: none; }
+.picker-host { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: var(--sp-1) var(--sp-2); border-bottom: var(--subtle); }
+.picker-host small { grid-column: 1 / -1; color: var(--ink-secondary); overflow-wrap: anywhere; }

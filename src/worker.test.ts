@@ -106,7 +106,7 @@ test('单 Bot 降级，剔除主页并匹配问题与运行态', async () => {
     }
   }, [])
   assert.deepEqual(result.degraded, ['乙'])
-  assert.equal(result.sessions.length, 1)
+  assert.deepEqual(result.sessions.map((c) => c.chatId), ['a', 'b'])
   assert.equal(result.sessions[0].running, true)
   assert.equal(result.sessions[0].lastSaid, '原始回复')
   assert.equal(result.sessions[0].needs?.text, '确认？')
@@ -940,7 +940,7 @@ test('派工按最新 ID 去重，优先来源会话并拒绝同名误配，等�
   ])
   offline = true
   const fallback = await poll()
-  assert.deepEqual(fallback.sessions.map(s => s.workerCount), [2, 0, 0, 0])
+  assert.deepEqual(fallback.sessions.map(s => s.workerCount), [2, 0, 0, 0, 0])
   assert.equal(fallback.sessions[0].running, true)
 })
 
@@ -1138,4 +1138,23 @@ test('An idle named main agent does not own a shared folder permission badge', a
       sibling ? ['other'] : [])
     assert.deepEqual(evaluate(hub, sessions, 11).notices, [])
   }
+})
+
+test('Roster entries advertised by another server never resolve against local chats', async () => {
+  const requests: string[] = []
+  const result = await syncSessions(async (args) => {
+    if (args[0] === 'worktree') return { worktrees: [] }
+    if (args[0] === 'agent') return { agents: [] }
+    if (args[1] === 'list') return { bots: [
+      { name: 'Studio' }, { name: 'Studio', server: { on: 'peer' } },
+      { name: 'External', server: { on: 'peer' } }
+    ] }
+    if (args[1] === 'chats') {
+      requests.push(args[2])
+      return { chats: [{ id: 'home', home: true }] }
+    }
+    return { items: [] }
+  }, [])
+  assert.deepEqual(requests, ['--bot=Studio'])
+  assert.equal(result.sessions.length, 1)
 })

@@ -1556,3 +1556,79 @@ test('Status on task cards carries the chosen ID while Active requests the entir
   const action = calls.at(-1)
   assert.ok(action?.kind === 'status' && action.taskId === 'second')
 })
+
+test('Picker offers paired hosts inline and updates results without replacing the search field', async () => {
+  const { click, html, snapshot, listeners, calls, document } = await panel('checkout', { language: 'en' })
+  snapshot.localRuntimeId = 'A'
+  const host = { id: 'paired', name: 'Studio', runtimeId: 'B', enabled: false, loading: false, scanError: false }
+  snapshot.hosts = [host]
+  await click('picker')
+  assert.ok(html('modal-root').includes('@Studio') && html('modal-root').includes('Local'))
+  await click('scan-host', { id: host.id })
+  assert.equal(calls.at(-1)?.kind, 'environment')
+  assert.equal(snapshot.environments?.paired.enabled, true)
+  const query = { value: 'needle' }
+  const results = { innerHTML: '', scrollTop: 9 }
+  const bar = { innerHTML: '' }
+  const nodes = new Map<string, object>([['#query', query], ['#results', results], ['#picker-hosts', bar]])
+  Object.assign(document.getElementById('modal-root')!, { querySelector: (key: string) => nodes.get(key) })
+  const change = () => listeners.get('hub.changed')!(snapshot)
+  host.enabled = host.loading = true
+  change()
+  assert.ok(bar.innerHTML.includes('Loading'))
+  host.loading = false
+  host.scanError = true
+  change()
+  assert.ok(bar.innerHTML.includes('Retry'))
+  host.scanError = false
+  snapshot.sessions.push({ ...sessions[0], runtimeId: 'B', title: 'needle result' })
+  change()
+  assert.ok(results.innerHTML.includes('needle result') && results.innerHTML.includes('data-runtime="B"'))
+  assert.equal(results.scrollTop, 9)
+  assert.equal(query.value, 'needle')
+})
+
+test('Machine choices are escaped, hidden on a single device, and shared by task binding and panel sync', async () => {
+  const { click, html, snapshot, calls } = await panel('checkout', { language: 'en' })
+  snapshot.localRuntimeId = 'A'
+  await click('picker')
+  assert.ok(!html('modal-root').includes('data-action="scan-host"'))
+  await click('close-modal')
+  snapshot.hosts = [{ id: 'paired', name: '<Studio>', runtimeId: 'B' }]
+  await click('open-new')
+  assert.ok(html('modal-root').includes('@&lt;Studio&gt;'))
+  await click('scan-host', { id: 'paired' })
+  await click('close-modal')
+  assert.deepEqual({ ...calls.at(-1) }, { kind: 'environment', id: 'paired', enabled: false })
+  snapshot.syncConfig = { mode: 'client', targetEnvId: 'paired' }
+  snapshot.syncStatus = 'Setup'
+  await click('open-rules')
+  const section = html('modal-root')
+  assert.ok(section.includes('PANEL SYNC') && section.includes('This Mac') && section.includes('Retry'))
+  assert.equal(section.match(/data-action="sync-location"/g)?.length, 3)
+  doesNotMatch(section, /Local Sync Hub|Mirror|sessions-mode|<Studio>/)
+  await click('sync-retry')
+  assert.deepEqual({ ...calls.at(-1) }, { kind: 'mirror', mode: 'client', targetEnvId: 'paired' })
+})
+
+test('Source chip mouse presses preserve the composing query while click still switches machines', async () => {
+  const { click, document, listeners, calls, snapshot } = await panel()
+  snapshot.localRuntimeId = 'A'
+  snapshot.hosts = [{ id: 'paired', name: 'Studio', runtimeId: 'B' }]
+  await click('picker')
+  const query = { id: 'query', value: 'zhong', selectionStart: 5 }
+  Object.assign(document, { activeElement: query })
+  let prevented = 0
+  const press = (chip: boolean) => listeners.get('modal-rootmousedown')!({
+    button: 0, target: { closest: () => chip }, preventDefault() { prevented++ }
+  })
+  press(true)
+  press(false)
+  await click('scan-host', { id: 'paired' })
+  assert.equal(calls.at(-1)?.kind, 'environment')
+  assert.equal(prevented, 1)
+  assert.equal(query.value, 'zhong')
+  Object.assign(document, { activeElement: null })
+  press(true)
+  assert.equal(prevented, 1)
+})
